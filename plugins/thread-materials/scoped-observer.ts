@@ -10,11 +10,9 @@ export function watchDocument(onChange:()=>void,signal?:AbortSignal):()=>void{
   observer?.disconnect();path=new Set();skipped=new Set<Node>(Array.from(document.querySelectorAll(SKIP)));
   for(const el of skipped)for(let n=el.parentNode;n;n=n.parentNode)path.add(n);
   observer=new MutationObserver(records=>{
-   // A change among the direct children of the timeline's ancestors can move the timeline: rebuild the scope.
-   if(records.some(r=>path.has(r.target))){
-    const now=Array.from(document.querySelectorAll(SKIP));
-    if(now.length!==skipped.size||now.some(n=>!skipped.has(n)))attach();
-   }else if(skipped.size===0&&document.querySelector(SKIP))attach();
+   // Opening the right panel adds a sibling without replacing the timeline.
+   // Observe that new branch too, including subsequent tab switches inside it.
+   if(records.some(r=>path.has(r.target)) || (skipped.size===0 && document.querySelector(SKIP)))attach();
    onChange();
   });
   const walk=(node:Node)=>{

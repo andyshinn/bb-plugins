@@ -96,24 +96,36 @@ export default function plugin(bb:BbPluginApi){
   if(planCache.size>=30)planCache.delete(planCache.keys().next().value!);
   planCache.set(threadId,{expires:Date.now()+30000,value});return value;
  }
+ async function ancestry(thread:{id:string;parentThreadId?:string|null;projectId?:string|null}){
+  const lineage=[thread.id];
+  let parent=thread.parentThreadId;
+  while(parent && lineage.length<50 && !lineage.includes(parent)){
+   const row=await bb.sdk.threads.get({threadId:parent});
+   if(row.projectId!==thread.projectId)break;
+   lineage.push(row.id);
+   parent=row.parentThreadId;
+  }
+  return lineage;
+ }
  async function gitFor(threadId:string){
   const thread=await bb.sdk.threads.get({threadId});
   const env=thread.environmentId?await bb.sdk.environments.get({environmentId:thread.environmentId}):null;
   if(!env?.path||!env.hostId)return {kind:"no-env" as const};
-  const key=env.hostId+":"+env.path,cached=gitCache.get(key);
+  const lineage=await ancestry(thread);
+  const key=JSON.stringify([env.hostId,env.path,lineage]),cached=gitCache.get(key);
   if(cached&&cached.expires>Date.now())return cached.value;
-  // Branches of the project's live threads with their top-level threads: the published block is the same in every thread of the project.
+  // Branches of the project's live threads with their top-level threads: the host filters the paths for this thread, if configured.
   const rows=thread.projectId?await loadProjectThreads((offset,limit)=>bb.sdk.threads.list({projectId:thread.projectId!,archived:false,limit,offset})):undefined;
-  const value=host.call("gitChanges",{path:env.path,...(rows?{branches:projectBranches(rows)}:{})},{hostId:env.hostId,timeoutMs:15000}).then(git=>rows?nameThreads(git,rows):git).catch(error=>({kind:"error" as const,message:error instanceof Error?error.message:String(error)}));
+  const value=host.call("gitChanges",{path:env.path,lineage,...(rows?{branches:projectBranches(rows)}:{})},{hostId:env.hostId,timeoutMs:15000}).then(git=>rows && !(git.kind==="ok" && git.server?.service)?nameThreads(git,rows):git).catch(error=>({kind:"error" as const,message:error instanceof Error?error.message:String(error)}));
   if(gitCache.size>=50)gitCache.delete(gitCache.keys().next().value!);
   gitCache.set(key,{expires:Date.now()+5000,value});return value;
  }
  /** Asks the project's server which commit runs; true when it was asked, so git has to be read again. */
- async function checkServer(environmentId:string,mode:"auto"|"now"|"task"):Promise<boolean>{
+ async function checkServer(environmentId:string,lineage:string[],mode:"auto"|"now"|"task"):Promise<boolean>{
   try{
    const env=await bb.sdk.environments.get({environmentId});
    if(!env?.path||!env.hostId)return false;
-   const {ran}=await host.call("checkServer",{path:env.path,mode},{hostId:env.hostId,timeoutMs:30000});
+   const {ran}=await host.call("checkServer",{path:env.path,mode,lineage},{hostId:env.hostId,timeoutMs:30000});
    if(ran)gitCache.clear();
    return ran;
   }catch{return false;}
@@ -126,8 +138,17 @@ export default function plugin(bb:BbPluginApi){
   }catch{return {};}
  }
  async function childrenOf(threadId:string){
-  const [open,archived]=await Promise.all([bb.sdk.threads.list({parentThreadId:threadId,includeHidden:false,limit:200}),bb.sdk.threads.list({parentThreadId:threadId,includeHidden:false,archived:true,limit:200}).catch(()=>[])]);
-  return [...open,...archived.filter(a=>!open.some(o=>o.id===a.id))].filter(x=>x.originPluginId!=="side-chat"&&!x.deletedAt);
+  async function list(archived:boolean){
+   const rows=[];
+   for(let offset=0;;offset+=200){
+    const page=await bb.sdk.threads.list({parentThreadId:threadId,includeHidden:false,archived,limit:200,offset});
+    rows.push(...page);
+    if(page.length<200)return rows;
+   }
+  }
+  const [open,archived]=await Promise.all([list(false),list(true).catch(()=>[])]);
+  const unique=new Map([...archived,...open].map(x=>[x.id,x]));
+  return [...unique.values()].filter(x=>x.originPluginId!=="side-chat"&&!x.deletedAt);
  }
  /** Names by launch order over every executor the thread ever had (subagents from the stored log, child threads):
      the first launched is «Неон». Resuming an agent keeps its family id, so its name stays. */
@@ -202,12 +223,11 @@ export default function plugin(bb:BbPluginApi){
   const dispositions=await readDispositions(input.threadId);delete dispositions[materialKey(item)];await bb.storage.kv.set("dispositions:"+input.threadId,dispositions);
   dropSnap(input.threadId);bb.realtime.publish("changed",{threadId:input.threadId});return item;
  });}
- async function snapshot({threadId,pages}:{threadId:string;pages:number},withAgents=true,queueHeld=false){
+ async function snapshot({threadId,pages}:{threadId:string;pages:number},withAgents=true,queueHeld=false,knownChildren?:Awaited<ReturnType<typeof childrenOf>>){
    const thread=await bb.sdk.threads.get({threadId});
    const env=thread.environmentId?await bb.sdk.environments.get({environmentId:thread.environmentId}):null;
    const previousIndex=await readIndex(threadId);
-   const listChildren=()=>childrenOf(threadId);
-   const [current,children,manual,dispositions,agentLog,leader]=await Promise.all([indexedHistory(threadId,pages,previousIndex),(withAgents?listChildren():Promise.resolve([])),read(threadId),readDispositions(threadId),withAgents?syncAgents(threadId):Promise.resolve(null),withAgents?agentModel(threadId):Promise.resolve({} as {model?:string})]);
+   const [current,children,manual,dispositions,agentLog,leader]=await Promise.all([indexedHistory(threadId,pages,previousIndex),(withAgents?knownChildren??childrenOf(threadId):[]),read(threadId),readDispositions(threadId),withAgents?syncAgents(threadId):Promise.resolve(null),withAgents?agentModel(threadId):Promise.resolve({} as {model?:string})]);
    const visibleChildren=children;
    const found=extract(current.rows,{workspacePath:env?.path||undefined,createdPaths:[...(previousIndex?.materials||[]),...manual].filter(x=>x.group==="result"&&(!x.hostId||x.hostId===env?.hostId)).map(x=>x.href)});
    const own=found.materials.map(x=>({...x,...(env?.hostId?{hostId:env.hostId}:{}),originThreadId:x.originThreadId||threadId}));
@@ -228,24 +248,31 @@ export default function plugin(bb:BbPluginApi){
    const projected=projectDispositions(merged,dispositions);
    return {hostId:env?.hostId||null,materials:projected.materials.slice(0,1000),archived:projected.archived,executors:sortExecutors(visibleExecutors(nameExecutors([...executors.values()]),await readHidden(threadId))),leaderModel:leader.model??null,executorsPartial:!!agentLog?.partial,tickets:withAgents?await planTickets(threadId):[],hasMore:index.partial,childrenTruncated:false,notice:await (async()=>{const t=await text();return [index.limited||merged.length>1000?t.indexLimited:"",index.partial?t.partialHistory:""].filter(Boolean).join(" ");})()};
  }
- /** Snapshot answers by thread: rebuilt only when the thread got a new event (its last seq moved),
+ /** Snapshot answers by thread: rebuilt only when the thread got a new event (its last seq moved), its children changed,
      after a write here, or on a thread status change; a moving thread is rebuilt at most every SNAP_MIN_MS.
      Before: every widget poll re-read up to 100 timeline segments and re-parsed them (0.1-0.5 s a call). */
  const SNAP_MIN_MS=5000,SNAP_MAX_MS=120000;
- const snapCache=new Map<string,{at:number;seq:string|null;value:Promise<Awaited<ReturnType<typeof snapshot>>>}>();
- const dropSnap=(threadId:string)=>{for(const k of [...snapCache.keys()])if(k.startsWith(threadId+":"))snapCache.delete(k);};
+ type CachedSnapshot={at:number;seq:string|null;children:string;data:Awaited<ReturnType<typeof snapshot>>};
+ const snapCache=new Map<string,{checked:number;value:Promise<CachedSnapshot>}>();
+ const dropSnap=(threadId:string)=>{namesCache.delete(threadId);for(const k of [...snapCache.keys()])if(k.startsWith(threadId+":"))snapCache.delete(k);};
  async function lastSeq(threadId:string):Promise<string|null>{
   try{const rows=await bb.sdk.threads.events.list({threadId,limit:"1",order:"desc"}) as unknown as {seq?:unknown}[];const seq=rows[0]?.seq;return seq===undefined||seq===null?null:String(seq);}catch{return null;}
  }
- async function cachedSnapshot(input:{threadId:string;pages:number}){
+ async function cachedSnapshot(input:{threadId:string;pages:number}):ReturnType<typeof snapshot>{
   const key=input.threadId+":"+input.pages,hit=snapCache.get(key),now=Date.now();
-  if(hit&&now-hit.at<SNAP_MIN_MS)return hit.value;
-  const seq=await lastSeq(input.threadId);
-  if(hit&&seq!==null&&hit.seq===seq&&now-hit.at<SNAP_MAX_MS)return hit.value;
-  const value=snapshot(input);
+  if(hit&&now-hit.checked<SNAP_MIN_MS)return (await hit.value).data;
+  // Register this read before awaiting the SDK so dropSnap also invalidates a cold read.
+  const value=(async()=>{
+   // A child can start without advancing its parent's event sequence.
+   const [seq,children]=await Promise.all([lastSeq(input.threadId),childrenOf(input.threadId)]);
+   const stamp=JSON.stringify(children.map(x=>[x.id,x.runtime.displayStatus,x.title,x.titleFallback]));
+   const previous=await hit?.value;
+   if(previous&&seq!==null&&previous.seq===seq&&previous.children===stamp&&now-previous.at<SNAP_MAX_MS)return previous;
+   return {at:now,seq,children:stamp,data:await snapshot(input,true,false,children)};
+  })();
   value.catch(()=>{if(snapCache.get(key)?.value===value)snapCache.delete(key);});
   if(snapCache.size>=40)snapCache.delete(snapCache.keys().next().value!);
-  snapCache.set(key,{at:now,seq,value});return value;
+  snapCache.set(key,{checked:now,value});return (await value).data;
  }
  bb.rpc.register(rpcContract,{
   snapshot:input=>cachedSnapshot(input),add,
@@ -274,11 +301,11 @@ export default function plugin(bb:BbPluginApi){
   commit:async({threadId,hash})=>{
    const thread=await bb.sdk.threads.get({threadId});
    const env=thread.environmentId?await bb.sdk.environments.get({environmentId:thread.environmentId}):null;
-   return env?.path&&env.hostId?host.call("commit",{path:env.path,hash},{hostId:env.hostId,timeoutMs:15000}):null;
+   return env?.path&&env.hostId?host.call("commit",{path:env.path,hash,lineage:await ancestry(thread)},{hostId:env.hostId,timeoutMs:15000}):null;
   },
   checkServer:async({threadId,mode})=>{
    const thread=await bb.sdk.threads.get({threadId});
-   return {ran:!!thread.environmentId&&await checkServer(thread.environmentId,mode)};
+   return {ran:!!thread.environmentId&&await checkServer(thread.environmentId,await ancestry(thread),mode)};
   },
   rollback:async({threadId,hash,lang})=>{
    for(const key of [...gitCache.keys()])gitCache.delete(key);
@@ -288,7 +315,7 @@ export default function plugin(bb:BbPluginApi){
    const key=threadId+":"+entry.hash+":"+entry.since;
    if(rollbacks.has(key))return {sent:false};
    rollbacks.add(key);
-   try{await bb.sdk.threads.send({threadId,input:[{type:"text",text:rollbackTask(lang,entry),mentions:[]}],mode:"queue-if-active"});}
+   try{await bb.sdk.threads.send({threadId,input:[{type:"text",text:rollbackTask(lang,entry,undefined,git.kind==="ok"?git.server?.service:undefined),mentions:[]}],mode:"queue-if-active"});}
    catch(error){rollbacks.delete(key);throw error;}
    return {sent:true};
   },
@@ -335,6 +362,16 @@ export default function plugin(bb:BbPluginApi){
   remove:async({threadId,id})=>write(async()=>{const items=await read(threadId);await bb.storage.kv.set("items:"+threadId,items.filter(x=>x.id!==id && x.group+":"+materialKey(x)!==id));dropSnap(threadId);bb.realtime.publish("changed",{threadId});return true;})
  });
  bb.cli.register(defineCli({name:"materials",summary:"Register materials in the thread widget",commands:{
+  git:cliCommand({summary:"Show the Git widget status for a thread",options:{thread:{type:"string",description:"Thread ID; defaults to current thread"},check:{type:"boolean",description:"Refresh the configured server check first"}},async run(input,ctx){
+   const threadId=threadIdSchema.parse(input.options.thread||ctx.threadId);
+   if(input.options.check){
+    const thread=await bb.sdk.threads.get({threadId});
+    if(!thread.environmentId || !await checkServer(thread.environmentId,await ancestry(thread),"now"))throw new Error("Server check unavailable");
+    projectChanged(thread.projectId);
+   }
+   const result=await gitFor(threadId);
+   return {exitCode:result.kind==="ok" && !result.server?.error?0:1,stdout:JSON.stringify(result)};
+  }}),
   add:cliCommand({summary:"Register a created result or user-provided source",options:{thread:{type:"string",description:"Thread ID; defaults to current thread"},title:{type:"string",required:true,description:"Document name"},href:{type:"string",required:true,description:"Absolute path or document URL"},group:{type:"enum",values:["result","source"],required:true,description:"result for created artifacts; source only for user-provided materials"}},async run(input,ctx){const item=await add(addSchema.parse({threadId:input.options.thread||ctx.threadId,title:input.options.title,href:input.options.href,group:input.options.group}));return {exitCode:0,stdout:JSON.stringify(item)};}})
  }}));
  // A finished turn or a child starting/finishing: widgets of the thread and its parent refresh (executors and git line).
@@ -343,12 +380,13 @@ export default function plugin(bb:BbPluginApi){
  const projectChanged=(projectId:string|null|undefined)=>{if(projectId)bb.realtime.publish("project",{projectId});};
  const finished=async(thread:{id:string;parentThreadId?:string|null;projectId?:string|null;environmentId?:string|null})=>{
   touch(thread);projectChanged(thread.projectId);
-  if(thread.projectId&&thread.environmentId&&await checkServer(thread.environmentId,"task"))projectChanged(thread.projectId);
+  if(thread.projectId&&thread.environmentId&&await checkServer(thread.environmentId,await ancestry(thread),"task"))projectChanged(thread.projectId);
  };
  bb.events.on("thread.idle",({thread})=>{void finished(thread);});
+ bb.events.on("thread.created",({thread})=>{if(thread.parentThreadId)touch(thread);});
  bb.events.on("thread.active",({thread})=>touch(thread));
  bb.events.on("thread.failed",({thread})=>{void finished(thread);});
  // An archived thread's branch leaves the count, a restored one comes back.
  for(const event of ["thread.archived","thread.unarchived"] as const)bb.events.on(event,({thread})=>{touch(thread);projectChanged(thread.projectId);});
- bb.events.on("thread.deleted",async({thread})=>{await write(async()=>{await bb.storage.kv.delete("items:"+thread.id);await bb.storage.kv.delete("dispositions:"+thread.id);await bb.storage.kv.delete("material-index:"+thread.id);await bb.storage.kv.delete("agent-log:"+thread.id);await bb.storage.kv.delete("hidden-executors:"+thread.id);hydrating.delete(thread.id);});});
+ bb.events.on("thread.deleted",async({thread})=>{touch(thread);await write(async()=>{await bb.storage.kv.delete("items:"+thread.id);await bb.storage.kv.delete("dispositions:"+thread.id);await bb.storage.kv.delete("material-index:"+thread.id);await bb.storage.kv.delete("agent-log:"+thread.id);await bb.storage.kv.delete("hidden-executors:"+thread.id);hydrating.delete(thread.id);});});
 }

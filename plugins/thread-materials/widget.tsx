@@ -10,7 +10,7 @@ import { explainError } from "./agent-error";
 import { commitPresentation, commitStatus, dateTime, displayAgentName, type Dict, type Lang } from "./i18n";
 import { chipSummary, githubCommitUrl, githubHistoryUrl, placePopover, readState, rollbackStep, toggle, visibleRows, writeState, type RollbackStep, type SectionId, type WidgetState } from "./widget-state";
 import { isImageHref, MaterialIcon, useThumbnail } from "./MaterialIcon";
-import { CARD_SCAN_EVENT } from "./card-chrome";
+import { CARD_SCAN_EVENT, watchChildSection } from "./card-chrome";
 
 export type GitState = GitChanges | { kind: "no-env" } | null;
 export type WidgetData = { materials: Material[]; executors: Executor[]; leaderModel: string | null; executorsPartial: boolean; hostId: string | null };
@@ -185,13 +185,13 @@ function BranchHead({ name, shared, server, onCheck, visible, t, lang }: { name:
  const status = server?.error ? { state: "failed", text: t.serverError[server.error], icon: "AlertTriangle" } : shared && { ...commitStatus(shared.local, shared.server, t), icon: "" };
  return <div className="tm-published-group" data-testid="tm-server">
   <div className="tm-published-server-head">
-   <p className="tm-published-ref"><Icon name="GitBranch" aria-hidden /><code dir="ltr">{name}</code>
+   <p className="tm-published-ref"><Icon name="GitBranch" aria-hidden /><code dir="ltr">{server?.service ? server.service + " · " + name : name}</code>
     {status && <span className="tm-branch-status" data-state={status.state} data-testid="tm-branch-status" title={status.text}><Icon name={status.icon || (status.state === "loading" ? "Clock" : "Check")} aria-hidden /><span className="sr-only">{status.text}</span></span>}</p>
    {server && <button type="button" className="tm-published-check" aria-label={t.serverCheck} title={t.serverCheck} aria-busy={checking} disabled={checking} onClick={() => void run("now")}>
     {checking ? <span className="tm-spinner" aria-hidden /> : <Icon name="RefreshCw" aria-hidden />}
    </button>}
   </div>
-  {shared && <p className="tm-published-note" title={shared.subject}><code dir="ltr">{shared.short}</code>{server && <> · {server.error && <span className="tm-published-server-error">{t.serverError[server.error]} · </span>}{when}</>}</p>}
+  {shared && <p className="tm-published-note" title={server?.service ? server.subject || name : shared.subject}><code dir="ltr">{server?.service ? server.hash ?? "—" : shared.short}</code>{server && <> · {server.error && <span className="tm-published-server-error">{t.serverError[server.error]} · </span>}{when}</>}</p>}
  </div>;
 }
 
@@ -201,8 +201,8 @@ const rollbackRows = new Map<string, "confirm" | "sent">();
 /** Opens a GitHub page the way the plugin opens any web link. */
 export const openWeb = (url: string) => { window.open(url, "_blank", "noopener,noreferrer"); };
 
-function RollbackRow({ entry, github, t, lang, onRollback }: { entry: DeployEntry; github: string | null; t: Dict; lang: Lang; onRollback: (hash: string) => Promise<void> }) {
- const key = entry.hash + ":" + entry.since;
+function RollbackRow({ entry, service, github, t, lang, onRollback }: { entry: DeployEntry; service?: string; github: string | null; t: Dict; lang: Lang; onRollback: (hash: string) => Promise<void> }) {
+ const key = (service ?? "") + ":" + entry.hash + ":" + entry.since;
  const [step, setStep] = useState<RollbackStep>(() => rollbackRows.get(key) ?? "idle"), [failed, setFailed] = useState(false);
  const cancel = useRef<HTMLButtonElement>(null), pressed = useRef(false);
  const move = (action: Parameters<typeof rollbackStep>[1]) => setStep(s => {
@@ -251,6 +251,7 @@ function GitDetails({ git, t, lang, onCheckServer, onRollback, onViewAll, onOpen
   <BranchHead name={published.ref} shared={git.shared} server={git.server} onCheck={onCheckServer} visible={visible} t={t} lang={lang} />
   <div className="tm-published-group">
    {work ? <UnsyncedTotal work={work} t={t} />
+    : git.server?.service && (git.server.error || !git.server.hash || git.shared?.server === null) ? <p className="tm-empty" role="status">{git.server.error ? t.serverError[git.server.error] : t.serverNotChecked}</p>
     : status?.state === "loading" ? <p className="tm-unreleased-done" data-state="loading"><Icon name="Clock" aria-hidden />{status.text}</p>
     : <p className="tm-unreleased-done"><Icon name="Check" aria-hidden />{t.synced}</p>}
    <CommitList commits={work ? work.commits : published.commits} limit={3} onOpen={onOpenCommit} t={t} />
@@ -260,7 +261,7 @@ function GitDetails({ git, t, lang, onCheckServer, onRollback, onViewAll, onOpen
    </div>
   </div>
   {releases && history.length > 0 && <div id={listId} className="tm-published-group" data-testid="tm-rollback">
-   <ul className="tm-published-commits" aria-label={t.rollbackTitle}>{history.map(entry => <RollbackRow key={entry.hash + ":" + entry.since} entry={entry} github={github} t={t} lang={lang} onRollback={onRollback} />)}</ul>
+   <ul className="tm-published-commits" aria-label={t.rollbackTitle}>{history.map(entry => <RollbackRow key={(git.server?.service ?? "") + entry.hash + ":" + entry.since} service={git.server?.service} entry={entry} github={github} t={t} lang={lang} onRollback={onRollback} />)}</ul>
    {allUrl && <button type="button" className="tm-textact tm-github-all" aria-label={t.githubAllAria} onClick={() => openWeb(allUrl)}><Icon name="ExternalLink" aria-hidden />{t.githubAll}</button>}
   </div>}
  </div>;
@@ -375,6 +376,11 @@ export function ChatWidget({ threadId, data, git, lang, t, openAll, openThread, 
  useEffect(() => { setState(readState(storage(), threadId)); setExpanded(null); }, [threadId]);
  const chipEls = useRef<Partial<Record<SectionId, HTMLButtonElement | null>>>({});
  const root = useRef<HTMLDivElement>(null);
+ // BB mounts its own child list before the first snapshot, and may replace it later.
+ useLayoutEffect(() => {
+  const card = root.current?.closest("[data-thread-context-card]");
+  if (card) return watchChildSection(card);
+ }, [threadId]);
  const closers = useRef(new Set<() => void>());
  const registerClose = useCallback((fn: () => void) => { closers.current.add(fn); return () => { closers.current.delete(fn); }; }, []);
  const onToggle = (id: SectionId) => { const next = toggle({ open }, id); setState(next); writeState(storage(), threadId, next); setExpanded(null); };
@@ -415,7 +421,7 @@ export function ChatWidget({ threadId, data, git, lang, t, openAll, openThread, 
  const ag = chips?.agents;
  const execCounts = executorCounts(list);
  const sumParts = data ? executorSummary(execCounts, lang, "short") : [];
- const labels = { git: "Git", agents: t.executors, result: t.createdMaterials, source: t.attachments };
+ const labels = { git: git?.kind === "ok" && git.server?.service ? "Git · " + git.server.service : "Git", agents: t.executors, result: t.createdMaterials, source: t.attachments };
  const section = (id: SectionId, body: ReactNode) => <section id={"tm-sec-" + id} className="tm-wsec" aria-label={labels[id]}>
   {body}
   {id === "agents" && data?.executorsPartial && <p className="tm-empty">{t.partial}</p>}

@@ -5,13 +5,13 @@
 import { execFile } from "node:child_process";
 import { open } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { DEPLOYED_REF, git, githubRepo, publishedBaseRef } from "./git-stats.ts";
+import { type DeployScope, deployRef, git, githubRepo, publishedBaseRef } from "./git-stats.ts";
 
 export type ServerFailure = "failed" | "timeout" | "bad-output" | "not-found" | "not-ancestor";
 // hash/subject: the deploy mark; checkedAt: last successful check in this host process; error: the last attempt failed.
 // history: earlier server commits from the journal, newest first, for the rollback list.
 export type DeployEntry = { hash: string; short: string; subject: string | null; since: number | null; until: number | null };
-export type ServerInfo = { hash: string | null; subject: string | null; checkedAt: number | null; error: ServerFailure | null; checking: boolean; history: DeployEntry[] };
+export type ServerInfo = { service?: string; hash: string | null; subject: string | null; checkedAt: number | null; error: ServerFailure | null; checking: boolean; history: DeployEntry[] };
 // The common commit: the tip of the base branch on GitHub. local/server: whether the project folder and the server have it; null when unknown.
 // github: the repository page when origin is on github.com.
 export type SharedCommit = { hash: string; short: string; subject: string; local: boolean | null; server: boolean | null; github: string | null };
@@ -27,7 +27,7 @@ type State = { lastAttempt?: number; baseAtAttempt?: string; checkedAt?: number;
 // One state per repository (its common git dir), so every worktree of a project shares one check.
 const states = new Map<string, State>();
 
-type Options = { now?: number; timeoutMs?: number };
+type Options = { scope?: DeployScope; now?: number; timeoutMs?: number };
 
 async function repo(path: string, deadline: number): Promise<{ root: string; key: string } | null> {
  const top = await git(path, ["rev-parse", "--show-toplevel"], deadline);
@@ -43,9 +43,9 @@ async function command(root: string, deadline: number): Promise<string | null> {
 }
 
 /** First line of the command's output. Nothing else of stdout or stderr is kept: they may hold addresses and paths. */
-function runCommand(cmd: string, cwd: string, timeoutMs: number): Promise<{ line: string } | { error: "failed" | "timeout" }> {
+function runCommand(cmd: string, cwd: string, timeoutMs: number, scope?: DeployScope): Promise<{ line: string } | { error: "failed" | "timeout" }> {
  return new Promise(done => {
-  const child = execFile("/bin/sh", ["-c", cmd], { cwd, timeout: timeoutMs, maxBuffer: OUTPUT_LIMIT, killSignal: "SIGKILL" }, (error, stdout) => {
+  const child = execFile("/bin/sh", ["-c", cmd], { cwd, env: { ...process.env, BB_DEPLOY_SCOPE: scope?.id }, timeout: timeoutMs, maxBuffer: OUTPUT_LIMIT, killSignal: "SIGKILL" }, (error, stdout) => {
    const e = error as { killed?: boolean; code?: unknown } | null;
    if (e?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return done({ error: "failed" });
    if (e) return done({ error: e.killed ? "timeout" : "failed" });
@@ -56,9 +56,9 @@ function runCommand(cmd: string, cwd: string, timeoutMs: number): Promise<{ line
  });
 }
 
-async function runCheck(root: string, cmd: string, base: string, timeoutMs: number): Promise<ServerFailure | null> {
+async function runCheck(root: string, cmd: string, base: string, timeoutMs: number, scope?: DeployScope): Promise<ServerFailure | null> {
  const deadline = Date.now() + timeoutMs + 10000;
- const out = await runCommand(cmd, root, timeoutMs);
+ const out = await runCommand(cmd, root, timeoutMs, scope);
  if ("error" in out) return out.error;
  if (!/^[0-9a-fA-F]{7,64}$/.test(out.line)) return "bad-output";
  const full = await git(root, ["rev-parse", "--verify", "-q", out.line.toLowerCase() + "^{commit}"], deadline);
@@ -66,7 +66,7 @@ async function runCheck(root: string, cmd: string, base: string, timeoutMs: numb
  const sha = full.out.trim();
  if (!(await git(root, ["merge-base", "--is-ancestor", sha, base], deadline)).ok) return "not-ancestor";
  // git skips the reflog line when the mark already points there, so the journal has one line per move.
- return (await git(root, ["update-ref", "--create-reflog", "-m", DEPLOY_LOG_MESSAGE, DEPLOYED_REF, sha], deadline)).ok ? null : "failed";
+ return (await git(root, ["update-ref", "--create-reflog", "-m", DEPLOY_LOG_MESSAGE, deployRef(scope), sha], deadline)).ok ? null : "failed";
 }
 
 /**
@@ -83,12 +83,14 @@ export async function checkServer(path: string, mode: "auto" | "now" | "task", o
  const baseRef = await publishedBaseRef(at.root, deadline);
  const baseTip = baseRef ? await git(at.root, ["rev-parse", "--verify", "-q", baseRef + "^{commit}"], deadline) : null;
  const base = baseTip?.ok ? baseTip.out.trim() : "";
- if (mode === "task") {
-  const mark = await git(at.root, ["rev-parse", "--verify", "-q", DEPLOYED_REF + "^{commit}"], deadline);
+ const scope = options.scope;
+ const key = at.key + ":" + deployRef(scope);
+ if (mode === "task" && !scope) {
+  const mark = await git(at.root, ["rev-parse", "--verify", "-q", deployRef(scope) + "^{commit}"], deadline);
   if (mark.ok && mark.out.trim() === base) return { ran: false };
  }
- const state = states.get(at.key) ?? {};
- states.set(at.key, state);
+ const state = states.get(key) ?? {};
+ states.set(key, state);
  if (state.running) return { ran: await state.running };
  const now = options.now ?? Date.now();
  if (mode === "auto" && state.lastAttempt !== undefined) {
@@ -98,7 +100,7 @@ export async function checkServer(path: string, mode: "auto" | "now" | "task", o
  state.lastAttempt = now;
  state.baseAtAttempt = base;
  state.running = (async () => {
-  const failure = base ? await runCheck(at.root, cmd, base, options.timeoutMs ?? COMMAND_TIMEOUT_MS) : "not-ancestor";
+  const failure = base ? await runCheck(at.root, cmd, base, options.timeoutMs ?? COMMAND_TIMEOUT_MS, scope) : "not-ancestor";
   if (failure) state.error = failure;
   else { state.error = undefined; state.checkedAt = options.now ?? Date.now(); }
   return true;
@@ -126,8 +128,8 @@ export function parseDeployLog(log: string, current: string | null): { hash: str
 }
 
 /** The journal's tail (the last 64 KB); empty when there is none (a mark set by hand, a reftable repository). */
-async function readDeployLog(commonDir: string): Promise<string> {
- const file = await open(join(commonDir, "logs", DEPLOYED_REF), "r").catch(() => null);
+async function readDeployLog(commonDir: string, scope?: DeployScope): Promise<string> {
+ const file = await open(join(commonDir, "logs", deployRef(scope)), "r").catch(() => null);
  if (!file) return "";
  try {
   const { size } = await file.stat();
@@ -139,14 +141,14 @@ async function readDeployLog(commonDir: string): Promise<string> {
 }
 
 /** The server line for the block; undefined when the project has no server command. */
-export async function serverInfo(path: string): Promise<ServerInfo | undefined> {
+export async function serverInfo(path: string, scope?: DeployScope): Promise<ServerInfo | undefined> {
  const deadline = Date.now() + 5000;
  const at = await repo(path, deadline);
  if (!at || !(await command(at.root, deadline))) return undefined;
- const mark = await git(at.root, ["log", "-1", "--no-show-signature", "--no-notes", "--encoding=UTF-8", "-z", "--format=%H%x00%h%x00%s", DEPLOYED_REF + "^{commit}", "--"], deadline);
+ const mark = await git(at.root, ["log", "-1", "--no-show-signature", "--no-notes", "--encoding=UTF-8", "-z", "--format=%H%x00%h%x00%s", deployRef(scope) + "^{commit}", "--"], deadline);
  const [full, hash, subject] = mark.ok && mark.out ? mark.out.split("\0") : [];
- const state = states.get(at.key);
- const log = await readDeployLog(at.key).catch(() => "");
+ const state = states.get(at.key + ":" + deployRef(scope));
+ const log = await readDeployLog(at.key, scope).catch(() => "");
  const history: DeployEntry[] = [];
  for (const entry of parseDeployLog(log, full || null)) {
   if (history.length >= HISTORY_LIMIT) break;
@@ -158,18 +160,18 @@ export async function serverInfo(path: string): Promise<ServerInfo | undefined> 
  // After a host restart the last journal line for the current mark is the latest success we know of.
  const last = log.trimEnd().split("\n").at(-1)?.match(/^[0-9a-f]+ ([0-9a-f]+) [^\t]* (\d+) [+-]\d{4}(?:\t|$)/);
  const logged = last && full && last[1] === full ? Number(last[2]) * 1000 : null;
- return { hash: hash || null, subject: subject ? subject.slice(0, 240) : null, checkedAt: state?.checkedAt ?? logged, error: state?.error ?? null, checking: !!state?.running, history };
+ return { ...(scope ? { service: scope.label } : {}), hash: hash || null, subject: subject ? subject.slice(0, 240) : null, checkedAt: state?.checkedAt ?? logged, error: state?.error ?? null, checking: !!state?.running, history };
 }
 
 /**
  * The common commit and where it is. The server counts only after a successful check; no command, no check yet or a failed one: unknown.
  */
-export async function sharedCommit(path: string, server: ServerInfo | undefined): Promise<SharedCommit | undefined> {
+export async function sharedCommit(path: string, server: ServerInfo | undefined, scope?: DeployScope): Promise<SharedCommit | undefined> {
  const deadline = Date.now() + 5000;
  const at = await repo(path, deadline);
  const ref = at && await publishedBaseRef(at.root, deadline);
  if (!at || !ref) return undefined;
- const tip = await git(at.root, ["log", "-1", "--no-show-signature", "--no-notes", "--encoding=UTF-8", "-z", "--format=%H%x00%h%x00%s", ref + "^{commit}", "--"], deadline);
+ const tip = await git(at.root, ["log", "-1", "--no-show-signature", "--no-notes", "--encoding=UTF-8", "-z", "--format=%H%x00%h%x00%s", ref + "^{commit}", "--", ...(scope?.paths ?? [])], deadline);
  const [hash, short, subject] = tip.ok && tip.out ? tip.out.split("\0") : [];
  if (!hash || !short) return undefined;
  const has = async (rev: string) => (await git(at.root, ["merge-base", "--is-ancestor", hash, rev], deadline)).ok;
@@ -177,6 +179,11 @@ export async function sharedCommit(path: string, server: ServerInfo | undefined)
  const head = basename(at.key) === ".git" ? await git(dirname(at.key), ["rev-parse", "--verify", "-q", "HEAD"], deadline) : null;
  const local = head?.ok && head.out.trim() ? await has(head.out.trim()) : null;
  const checked = !!server?.hash && !server.error && server.checkedAt !== null;
+ let deployed: boolean | null = checked ? await has(deployRef(scope)) : null;
+ if (checked && scope) {
+  const net = await git(at.root, ["diff", "--name-only", "--no-ext-diff", "--no-textconv", deployRef(scope), ref, "--", ...scope.paths], deadline);
+  deployed = net.ok ? !net.out : null;
+ }
  const origin = await git(at.root, ["remote", "get-url", "origin"], deadline);
- return { hash, short, subject: (subject ?? "").slice(0, 240), local, server: checked ? await has(DEPLOYED_REF) : null, github: origin.ok ? githubRepo(origin.out) : null };
+ return { hash, short, subject: (subject ?? "").slice(0, 240), local, server: deployed, github: origin.ok ? githubRepo(origin.out) : null };
 }

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
-import { definePluginApp,useRpc,useRealtime,useBbNavigate,useBbContext,useSettings, experimental_usePanelTabs, experimental_useAppPanel, experimental_useFixedTabTarget, Markdown, experimental_FileLink as FileLink, experimental_FilePreview as FilePreview, experimental_InfoSection as InfoSection, experimental_InfoList as InfoList, experimental_InfoListRow as InfoListRow, UrlLink, type ExperimentalThreadActionTabProps, type ExperimentalThreadTabProps } from "@get-bb/plugin-sdk/app";
+import {snapshotRefresh} from "./lib/snapshot-refresh";
+import { useCallback, useMemo, useEffect, useRef, useState, type MouseEvent } from "react";
+import { definePluginApp,useRpc,useRealtime,useBbNavigate,useBbContext,useSettings, experimental_useSidebarThreads, experimental_usePanelTabs, experimental_useAppPanel, experimental_useFixedTabTarget, Markdown, experimental_FileLink as FileLink, experimental_FilePreview as FilePreview, experimental_InfoSection as InfoSection, experimental_InfoList as InfoList, experimental_InfoListRow as InfoListRow, UrlLink, type ExperimentalThreadActionTabProps, type ExperimentalThreadTabProps } from "@get-bb/plugin-sdk/app";
 import { isPreviewPayload, previewRequest, sidecarPath, type PreviewPayload } from "./preview-target";
 import type { PluginFileOpenerProps } from "@get-bb/plugin-sdk/app";
 import { Icon } from "./components/ui/icon";
@@ -14,7 +15,7 @@ import {cardChrome} from "./card-chrome";
 import {MaterialDialog} from "./MaterialDialog";
 import {dict, displayAgentName, resolveLang, type Dict, type Lang} from "./i18n";
 import {ChatWidget, GitCommits, type GitState} from "./widget";
-import {isSectionId, type SectionId} from "./widget-state";
+import {isSectionId, withLiveChildren, type SectionId} from "./widget-state";
 type Snapshot={materials:Material[];archived:Material[];executors:Executor[];leaderModel:string|null;executorsPartial:boolean;hasMore:boolean;childrenTruncated:boolean;hostId:string|null;notice:string;tickets:PlanTicket[]};
 /** Interface language from the plugin's `language` setting; auto follows the page, then the browser. */
 function useLang():{lang:Lang;t:Dict}{
@@ -63,7 +64,7 @@ function PanelExecutors({data,lang,t}:{data:Snapshot|null;lang:Lang;t:Dict}){
  </InfoSection>;
 }
 /** Last answers per thread for the page's lifetime: a widget that bb mounts again (the right panel closed)
-    shows them at once and asks the server only when they are older than the poll period. */
+    shows them at once while checking the current snapshot on the server. */
 const snapMemo=new Map<string,{at:number;data:unknown}>(),gitMemo=new Map<string,{at:number;data:unknown}>();
 const sameJson=(a:unknown,b:unknown)=>a===b||JSON.stringify(a)===JSON.stringify(b);
 /** bb--git's own "Changes" row in the thread context card. */
@@ -101,7 +102,7 @@ function GitLine({git,t}:{git:GitState;t:Dict}){
  if(!git)return plain(t.gitLoading);if(git.kind==="not-git")return plain(t.notGit);if(git.kind==="no-env")return plain(t.noEnv);if(git.kind==="error")return plain(t.gitError,git.message);
  const ge=git.truncated?"≥":"";const clean=git.files===0&&git.unpushedCommits===0;
  const hint=t.gitHint({added:git.uncommitted.added,removed:git.uncommitted.removed,commits:git.unpushedCommits,base:git.base,baseRef:git.baseRef,truncated:git.truncated});
- return <ul ref={self} className="tm-ul"><InfoListRow leading={<Icon name="GitBranch" aria-hidden/>} name={git.branch} title={hint+" · "+t.openChanges} trailing={clean?<span className="tm-git-muted">{t.noChanges}</span>:<span className="tm-git-stats"><span className="tm-git-add">{ge}+{git.added}</span><span className="tm-git-del">{ge}−{git.removed}</span><span className="tm-git-muted">{ge}{t.files(git.files)}</span></span>} onSelect={()=>openChanges(self.current)}/></ul>;
+ return <ul ref={self} className="tm-ul"><InfoListRow leading={<Icon name="GitBranch" aria-hidden/>} name={git.server?.service ? git.server.service+" · "+git.branch : git.branch} title={hint+" · "+t.openChanges} trailing={clean?<span className="tm-git-muted">{t.noChanges}</span>:<span className="tm-git-stats"><span className="tm-git-add">{ge}+{git.added}</span><span className="tm-git-del">{ge}−{git.removed}</span><span className="tm-git-muted">{ge}{t.files(git.files)}</span></span>} onSelect={()=>openChanges(self.current)}/></ul>;
 }
 const tab={id:"materials",context:{kind:"thread" as const},availability:"fixed" as const,experimental_target:{validate:isSectionId}};
 type CommitTarget={hash:string;thread?:string};
@@ -161,27 +162,50 @@ function Materials({threadId,environment,widget=false,archiveOnly=false}:Experim
  const panelState=experimental_usePanelTabs(); const visibleRef=useRef(true);
  const sectionTarget=experimental_useFixedTabTarget<SectionId>(tab);
  visibleRef.current=widget ? !panelState.open : panelState.open && panelState.tabs.some(t=>t.key===panelState.selectedKey && t.detail.kind==="plugin" && t.detail.pluginId==="thread-materials");
- const [data,setData]=useState<Snapshot|null>(()=>(snapMemo.get(threadId+":1")?.data as Snapshot|undefined)??null),[error,setError]=useState(""),[pages,setPages]=useState(1),[busy,setBusy]=useState(false);
+ const [snapshot,setData]=useState<Snapshot|null>(()=>(snapMemo.get(threadId+":1")?.data as Snapshot|undefined)??null),[error,setError]=useState(""),[pages,setPages]=useState(1),[busy,setBusy]=useState(false);
  const [removing,setRemoving]=useState<Material|null>(null),[actionBusy,setActionBusy]=useState(false),[actionError,setActionError]=useState("");
 
  const openCommit=(c:{hash:string;thread?:string})=>{panel.openTab({tab:commitTab,title:t.commitTab+" "+c.hash.slice(0,8),params:{hash:c.hash,...(c.thread?{thread:c.thread}:{})}});};
  const openArchive=()=>{panel.openTab({tab:{id:"archive",context:{kind:"thread"},availability:"action"},title:t.archive});};
  const deletedExecutors=useRef(new Set<string>());
- const generation=useRef(0),inflight=useRef(false),stale=useRef(false);
- const load=useCallback(async()=>{
-  if(inflight.current)return; inflight.current=true; const g=generation.current; setBusy(true);
-  try{const next=await rpc.call("snapshot",{threadId,pages});snapMemo.set(threadId+":"+pages,{at:Date.now(),data:next});if(g===generation.current){setData(prev=>{const filtered={...next,executors:next.executors.filter(x=>!deletedExecutors.current.has(x.id))};return sameJson(prev,filtered)?prev:filtered;});setError("");}}
-  catch(e){if(g===generation.current)setError(e instanceof Error?e.message:String(e));}
-  finally{if(g===generation.current){inflight.current=false;setBusy(false);}}
- },[rpc,threadId,pages]);
+ const sidebar=experimental_useSidebarThreads();
+ const data=useMemo<Snapshot|null>(()=>{
+  if(archiveOnly||sidebar.status!=="ready")return snapshot;
+  const executors=withLiveChildren(threadId,sidebar.threads,snapshot?.executors??[],deletedExecutors.current);
+  if(snapshot)return executors===snapshot.executors?snapshot:{...snapshot,executors};
+  if(!executors.length)return null;
+  return {executors,materials:[],archived:[],leaderModel:null,executorsPartial:true,hasMore:false,childrenTruncated:false,hostId:null,notice:"",tickets:[]};
+ },[threadId,snapshot,sidebar.threads,sidebar.status,archiveOnly]);
+ const activeLoad=useRef<(() => Promise<void>)|null>(null),stale=useRef(false);
+ const load=useMemo(()=>snapshotRefresh(async current=>{
+  if(activeLoad.current!==load)return;
+  if(!visibleRef.current){stale.current=true;setBusy(false);return;}
+  setBusy(true);
+  try{
+   const next=await rpc.call("snapshot",{threadId,pages});
+   if(activeLoad.current!==load||!current()||stale.current)return;
+   const filtered={...next,executors:next.executors.filter(x=>!deletedExecutors.current.has(x.id))};
+   snapMemo.set(threadId+":"+pages,{at:Date.now(),data:filtered});
+   setData(prev=>sameJson(prev,filtered)?prev:filtered);
+   setError("");
+  }catch(e){if(activeLoad.current===load&&current())setError(e instanceof Error?e.message:String(e));}
+  finally{if(activeLoad.current===load&&current())setBusy(false);}
+ }),[rpc,threadId,pages]);
  // Every 10 s while visible; every 4 s in the widget while an executor runs, so its current action stays fresh.
  const live=widget&&!!data?.executors.some(x=>x.state==="running");
- useEffect(()=>{generation.current++;inflight.current=false;const m=snapMemo.get(threadId+":"+pages);setData((m?.data as Snapshot|undefined)??null);if(visibleRef.current&&(!m||Date.now()-m.at>10000))void load();else if(!visibleRef.current)stale.current=true;return()=>{generation.current++;};},[load]);
- useEffect(()=>{const timer=setInterval(()=>{if(!document.hidden && visibleRef.current)void load();},live?4000:10000);return()=>clearInterval(timer);},[load,live]);
+ useEffect(()=>{
+  activeLoad.current=load;
+  stale.current=!visibleRef.current;
+  setBusy(false);
+  setData((snapMemo.get(threadId+":"+pages)?.data as Snapshot|undefined)??null);
+  if(visibleRef.current)void load();
+  return()=>{activeLoad.current=null;};
+ },[load]);
+ useEffect(()=>{const timer=setInterval(()=>{if(!document.hidden && visibleRef.current)void load(false);},live?4000:10000);return()=>clearInterval(timer);},[load,live]);
  useEffect(()=>{setPages(1);setRemoving(null);setActionError("");},[threadId]);
 
  // Signals for this thread only (bb publishes them for every thread's turn); hidden: reread when shown.
- useRealtime("changed",payload=>{if(!forThread(payload,threadId))return;if(visibleRef.current)void load();else stale.current=true;});
+ useRealtime("changed",payload=>{if(!forThread(payload,threadId))return;for(const key of snapMemo.keys())if(key.startsWith(threadId+":"))snapMemo.delete(key);if(visibleRef.current)void load();else stale.current=true;});
  const visibleNow=visibleRef.current;
  useEffect(()=>{if(visibleNow&&stale.current){stale.current=false;void load();}},[visibleNow,load]);
  const [git,reloadGit]=useGit(threadId,visibleRef);const openMaterial=useOpenMaterial(threadId,data?.hostId??null);
@@ -246,11 +270,11 @@ export default definePluginApp(app=>{
  // Tab titles are fixed strings at registration: they follow the page or browser language (the setting is not readable here).
  const boot=dict(resolveLang("auto",[document.documentElement.lang,navigator.language]));
  app.contentScripts.register({id:"card-chrome",mount:({signal})=>cardChrome(signal)});
- app.slots.experimental_tab({id:"archive",context:{kind:"thread"},availability:"action",title:boot.archive,icon:"Files",layout:"flush",component:props=><Materials {...props} archiveOnly/>});
- app.slots.experimental_tab({...tab,title:"Chat widget",icon:"MessageSquare",layout:"flush",component:Materials});
+ app.slots.experimental_tab({id:"archive",context:{kind:"thread"},availability:"action",title:boot.archive,icon:"Files",layout:"flush",component:props=><Materials key={props.threadId} {...props} archiveOnly/>});
+ app.slots.experimental_tab({...tab,title:"Chat widget",icon:"MessageSquare",layout:"flush",component:props=><Materials key={props.threadId} {...props}/>});
  app.slots.experimental_tab({...previewTab,title:boot.previewTab,icon:"FileText",layout:"flush",component:FilePreviewTab,useVisible:()=>experimental_useFixedTabTarget(previewTab)!==null});
  app.slots.experimental_tab({...commitTab,title:boot.commitTab,icon:"GitBranch",layout:"flush",component:CommitTab,run:({experimental_panel:panel})=>{panel.openTab({tab,target:"git"});}});
  app.slots.fileOpener({id:"sidecar-preview",title:boot.previewTab,extensions:["json","jsonc"],component:SidecarFile});
  app.slots.experimental_tab({id:"agent-work",context:{kind:"thread"},availability:"action",title:boot.agentWork,icon:"Workflow",layout:"flush",component:AgentWork});
- app.slots.experimental_threadContextCardRow({id:"materials-widget",group:"zz_materials",order:0,component:props=><Materials {...props} widget/>});
+ app.slots.experimental_threadContextCardRow({id:"materials-widget",group:"zz_materials",order:0,component:props=><Materials key={props.threadId} {...props} widget/>});
 });

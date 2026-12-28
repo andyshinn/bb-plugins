@@ -1,5 +1,7 @@
 // State and summaries of the chat widget's chip row. Pure: no React, no SDK, so tests run it directly.
 
+import { sortExecutors, threadState, type Executor } from "./agents.ts";
+
 export type SectionId = "git" | "agents" | "result" | "source";
 export type WidgetState = { open: SectionId | null };
 export const SECTIONS: readonly SectionId[] = ["git", "agents", "result", "source"];
@@ -84,4 +86,31 @@ export function githubCommitUrl(github: string | null | undefined, hash: string)
 export function githubHistoryUrl(github: string | null | undefined, ref: string): string | null {
  const branch = ref.split("/").slice(1).filter(Boolean);
  return github && branch.length ? github + "/commits/" + branch.map(encodeURIComponent).join("/") : null;
+}
+
+type SidebarChild = {
+ id:string; parentThreadId:string|null; isHidden:boolean; isArchived:boolean; originKind:string|null;
+ originPluginId:string|null; displayTitle:string; runtimeStatus:string; createdAt:number; updatedAt:number;
+};
+
+/** Fill the gap between BB publishing children and the detailed snapshot arriving.
+ * Keep historical agents, server names and model details. Never persist provisional rows. */
+export function withLiveChildren(parent:string, threads:readonly SidebarChild[], executors:Executor[], deleted:ReadonlySet<string>) {
+ const byId = new Map(executors.map(x => [x.id, x]));
+ let changed = false;
+ for (const child of threads) {
+  if (child.parentThreadId !== parent || child.id === parent || child.isHidden || child.isArchived ||
+      child.originKind !== null || child.originPluginId === "side-chat" || deleted.has(child.id)) continue;
+  const known = byId.get(child.id);
+  const state = threadState(child.runtimeStatus);
+  if (known && known.state === state) continue;
+  const endedAt = state === "running" ? null : child.updatedAt;
+  byId.set(child.id, known ? { ...known, state, endedAt } : {
+   id:child.id, threadId:child.id, title:child.displayTitle, kind:"thread", state,
+   model:null, modelSource:"inherited", startedAt:child.createdAt, endedAt, activeSince:null,
+   durationMs:null, toolUses:null, tokens:null, summary:null, agentType:null,
+  });
+  changed = true;
+ }
+ return changed ? sortExecutors([...byId.values()]) : executors;
 }

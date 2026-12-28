@@ -28,13 +28,13 @@ const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 // A thread branch and the top-level thread it belongs to (a child thread's branch belongs to its root thread).
 export type ProjectBranch = { name: string; root: string };
 // branches: environment branches of the project's live threads; when given, the published block covers all of them.
-type Options = { timeoutMs?: number; untrackedLimit?: number; branches?: readonly ProjectBranch[] };
+type Options = { timeoutMs?: number; untrackedLimit?: number; branches?: readonly ProjectBranch[]; scope?: DeployScope };
 
 export function git(cwd: string, args: string[], deadline: number, input?: string): Promise<{ ok: boolean; out: string }> {
  if (!(GIT_COMMANDS as readonly string[]).includes(args[0])) throw new Error("git " + args[0] + " is not allowed");
- // The only writes: the deploy mark, to a full commit hash; the only config read: the local server command.
- if (args[0] === "update-ref" && !(args.length === 6 && args[1] === "--create-reflog" && args[2] === "-m" && args[3] === "bb: server check" && args[4] === "refs/bb/deployed" && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(args[5]!))) throw new Error("git update-ref is only allowed for the deploy mark");
- if (args[0] === "config" && args.join(" ") !== "config --local --get bb.deployedCommand") throw new Error("git config is only allowed to read bb.deployedCommand");
+ // The only writes: the deploy mark, to a full commit hash; local config reads: command and service bindings.
+ if (args[0] === "update-ref" && !(args.length === 6 && args[1] === "--create-reflog" && args[2] === "-m" && args[3] === "bb: server check" && (args[4] === "refs/bb/deployed" || /^refs\/bb\/services\/[a-z][a-z0-9-]{0,39}$/.test(args[4]!)) && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(args[5]!))) throw new Error("git update-ref is only allowed for the deploy mark");
+ if (args[0] === "config" && args.join(" ") !== "config --local --get bb.deployedCommand" && args.join(" ") !== "config --local --default [] --get bb.deployScopes") throw new Error("git config is only allowed to read bb.deployedCommand");
  if (args[0] === "remote" && args.join(" ") !== "remote get-url origin") throw new Error("git remote is only allowed to read the origin address");
  const timeout = Math.max(500, deadline - Date.now());
  return new Promise(resolve => {
@@ -118,7 +118,7 @@ export const parseLog = (out: string): GitCommit[] => {
 };
 
 /** The base branch on GitHub (full ref) and its latest three commits. */
-async function readPublished(root: string, preferred: string, deadline: number): Promise<{ ref: string; commits: GitCommit[] } | undefined> {
+async function readPublished(root: string, preferred: string, deadline: number, paths: string[] = []): Promise<{ ref: string; commits: GitCommit[] } | undefined> {
  let ref = preferred;
  if (!publishedRef(ref)) {
   // Some clones do not have a symbolic origin/HEAD yet.
@@ -129,7 +129,7 @@ async function readPublished(root: string, preferred: string, deadline: number):
  }
  if (!publishedRef(ref)) return;
  const log = await git(root, ["log", "--first-parent", "--no-show-signature", "--no-notes", "--encoding=UTF-8",
-  "-z", "-n", "3", "--format=%h%x00%s", ref, "--"], deadline);
+  "-z", "-n", "3", "--format=%h%x00%s", ref, "--", ...paths], deadline);
  return { ref, commits: log.ok ? parseLog(log.out) : [] };
 }
 
@@ -184,6 +184,35 @@ export function nameThreads(git: GitChanges, threads: readonly ThreadRow[]): Git
 type ProjectUnreleased = { added: number; removed: number; count: number; threads: number; pending: number; deployed: boolean; commits: GitCommit[] };
 // Deployed commit: set by the plugin from the server command (deploy-check.ts, with a reflog journal) or by the agent after a checked rollout. Shared by every worktree.
 export const DEPLOYED_REF = "refs/bb/deployed";
+export type DeployScope = { id: string; label: string; paths: string[]; threads: string[] };
+export const deployRef = (scope?: DeployScope) => scope ? "refs/bb/services/" + scope.id : DEPLOYED_REF;
+
+/** Only the local repository config can opt in. The closest explicit binding wins. */
+export async function deployScope(root: string, lineage: readonly string[] = []): Promise<DeployScope | undefined> {
+ if (!lineage.length) return;
+ const cfg = await git(root, ["config", "--local", "--default", "[]", "--get", "bb.deployScopes"], Date.now() + 5000);
+ if (!cfg.ok) {
+  if (!(await git(root, ["rev-parse", "--show-toplevel"], Date.now()+5000)).ok) return;
+  throw new Error("Cannot read local deployment scopes");
+ }
+ const rows: unknown = JSON.parse(cfg.out);
+ if (!Array.isArray(rows) || rows.length > 64) throw new Error("Invalid deployment scopes");
+ const ids = new Set<string>(), byThread = new Map<string, DeployScope>();
+ for (const r of rows) {
+  if (!r || typeof r.id !== "string" || !/^[a-z][a-z0-9-]{0,39}$/.test(r.id) || ids.has(r.id)
+   || typeof r.label !== "string" || !/^[\p{L}\p{N} _.-]{1,32}$/u.test(r.label)
+   || !Array.isArray(r.paths) || !r.paths.length || r.paths.length > 100
+   || !r.paths.every((p: unknown) => typeof p === "string" && /^(?::\(exclude\))?[\p{L}\p{N}_*][\p{L}\p{N}_ ./*-]{0,255}$/u.test(p) && !p.includes(".."))
+   || !r.paths.some((p: string) => !p.startsWith(":")) || !Array.isArray(r.threads)) throw new Error("Invalid deployment scope");
+  ids.add(r.id);
+  for (const id of r.threads) {
+   if (typeof id !== "string" || !/^thr_[a-z0-9]+$/.test(id) || byThread.has(id)) throw new Error("Invalid or duplicate deployment thread");
+   byThread.set(id, r);
+  }
+ }
+ for (const id of lineage) if (byThread.has(id)) return byThread.get(id);
+}
+
 // Keyed by the base tip, every counted branch tip and its root threads, so it is shared by all worktrees of the repository and recomputed only when one of them moves.
 // shortcut: at most 200 unreleased commits are listed; page the list if a project ever keeps more unreleased.
 export const UNRELEASED_LIMIT = 200;
@@ -221,7 +250,8 @@ export function parseCandidates(out: string): Candidate[] {
  * A whole branch is released when merging it into the target leaves the target's tree as it is.
  * `ignoreMark` gives the count without the mark: what the thread branches have on top of the base branch.
  */
-async function projectUnreleased(root: string, baseRef: string, branches: readonly ProjectBranch[], current: { name: string; sha: string }, deadline: number, ignoreMark = false): Promise<ProjectUnreleased | null> {
+async function projectUnreleased(root: string, baseRef: string, branches: readonly ProjectBranch[], current: { name: string; sha: string }, deadline: number, ignoreMark = false, scope?: DeployScope): Promise<ProjectUnreleased | null> {
+ const paths = scope?.paths ?? [];
  const [refs, baseTip] = await Promise.all([
   git(root, ["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/"], deadline),
   git(root, ["rev-parse", "--verify", "-q", baseRef + "^{commit}"], deadline),
@@ -229,7 +259,7 @@ async function projectUnreleased(root: string, baseRef: string, branches: readon
  if (!refs.ok || !baseTip.ok || !baseTip.out.trim()) return null;
  const base = baseTip.out.trim();
  // A mark that is not a commit or not an ancestor of the base is ignored: the block falls back to the base branch.
- const mark = ignoreMark ? { ok: false, out: "" } : await git(root, ["rev-parse", "--verify", "-q", DEPLOYED_REF + "^{commit}"], deadline);
+ const mark = ignoreMark ? { ok: false, out: "" } : await git(root, ["rev-parse", "--verify", "-q", deployRef(scope) + "^{commit}"], deadline);
  const deployed = mark.ok && mark.out.trim() && (await git(root, ["merge-base", "--is-ancestor", mark.out.trim(), base], deadline)).ok ? mark.out.trim() : null;
  const target = deployed ?? base;
  const tips = new Map<string, string>();
@@ -247,17 +277,24 @@ async function projectUnreleased(root: string, baseRef: string, branches: readon
   named.set(b.name, entry);
  }
  if (current.sha && !named.has(current.name)) named.set(current.name, { sha: current.sha, roots: new Set(["branch:" + current.name]) });
- const key = base + " " + (deployed ?? "no-mark") + " " + [...named].map(([n, e]) => n + "=" + e.sha + ":" + [...e.roots].sort().join(",")).sort().join(" ");
+ const key = JSON.stringify([root, scope?.id, paths]) + base + " " + (deployed ?? "no-mark") + " " + [...named].map(([n, e]) => n + "=" + e.sha + ":" + [...e.roots].sort().join(",")).sort().join(" ");
  const cached = projectCache.get(key);
  if (cached) return cached;
  const value = (async (): Promise<ProjectUnreleased | null> => {
   // With a deploy mark only the base branch counts: what is on GitHub and not on the server yet. Thread branches are counted apart, by a call with ignoreMark.
   const shas = deployed ? [] : [...new Set([...named.values()].map(e => e.sha))];
   // One symmetric range per branch: git drops its commits whose change the base got after that branch's fork point.
+  // A file restored to the deployed version needs no release.
+  let pending = paths;
+  if (scope && deployed) {
+   const diff = await git(root, ["diff", ...diffFlags, "--name-only", "-z", deployed, base, "--", ...paths], deadline);
+   if (!diff.ok) return null;
+   pending = diff.out.split("\0").filter(Boolean).map(p => ":(literal)" + p);
+  }
   const [lists, onBase] = await Promise.all([
-   inPool(shas, 8, sha => git(root, ["rev-list", "--cherry-pick", "--right-only", "--no-merges", target + "..." + sha], deadline)),
+   inPool(shas, 8, sha => git(root, ["rev-list", "--cherry-pick", "--right-only", "--no-merges", target + "..." + sha, "--", ...paths], deadline)),
    // Base commits after the deploy mark count even when their thread branch is archived.
-   deployed ? git(root, ["rev-list", "--no-merges", deployed + ".." + base], deadline) : Promise.resolve({ ok: true, out: "" }),
+   deployed && (!scope || pending.length) ? git(root, ["rev-list", "--no-merges", deployed + ".." + base, "--", ...pending], deadline) : Promise.resolve({ ok: true, out: "" }),
   ]);
   if (lists.some(l => !l.ok) || !onBase.ok) return null;
   const perSha = new Map(shas.map((sha, i) => [sha, lists[i]!.out.split("\n").filter(Boolean)]));
@@ -272,8 +309,8 @@ async function projectUnreleased(root: string, baseRef: string, branches: readon
   if (!hashes.length) return { added: 0, removed: 0, count: 0, threads: 0, pending: 0, deployed: !!deployed, commits: [] };
   // no -n with --no-walk: it turns the list back into a history walk
   const [info, patch] = await Promise.all([
-   git(root, ["log", "--no-walk=sorted", "--no-show-signature", "--no-notes", "--encoding=UTF-8", "--numstat", "--format=%x01%H%x09%h%x09%at%x09%s", ...diffFlags, ...hashes, "--"], deadline),
-   git(root, ["log", "--no-walk", "--no-show-signature", "--no-notes", "-p", "--format=commit %H", ...diffFlags, ...hashes, "--"], deadline),
+   git(root, ["log", "--no-walk=sorted", "--no-show-signature", "--no-notes", "--encoding=UTF-8", "--numstat", "--format=%x01%H%x09%h%x09%at%x09%s", ...diffFlags, ...hashes, "--", ...paths], deadline),
+   git(root, ["log", "--no-walk", "--no-show-signature", "--no-notes", "-p", "--format=commit %H", ...diffFlags, ...hashes, "--", ...paths], deadline),
   ]);
   if (!info.ok || !patch.ok) return null;
   const candidates = parseCandidates(info.out);
@@ -283,7 +320,7 @@ async function projectUnreleased(root: string, baseRef: string, branches: readon
   for (const line of ids.out.split("\n")) { const [id, hash] = line.split(" "); if (id && hash) patchOf.set(hash, id); }
   // Author time + subject of base commits since the oldest candidate; a transplant is committed no earlier than it was authored.
   const since = Math.min(...candidates.map(c => Number(c.at) || 0));
-  const baseLog = await git(root, ["log", "--no-merges", "--no-show-signature", "--no-notes", "--encoding=UTF-8", "--format=%at%x09%s", "--since=" + new Date(since * 1000).toISOString(), target, "--"], deadline);
+  const baseLog = await git(root, ["log", "--no-merges", "--no-show-signature", "--no-notes", "--encoding=UTF-8", "--format=%at%x09%s", "--since=" + new Date(since * 1000).toISOString(), target, "--", ...paths], deadline);
   if (!baseLog.ok) return null;
   const inBase = new Set(baseLog.out.split("\n").filter(Boolean));
   // Group copies of one change: union by patch-id or by author time + subject.
@@ -338,6 +375,7 @@ export async function publishedBaseRef(root: string, deadline: number): Promise<
 }
 
 export async function gitChanges(cwd: string, options: Options = {}): Promise<GitChanges> {
+ const paths = options.scope?.paths ?? [];
  const started = Date.now();
  const deadline = started + (options.timeoutMs ?? 10000);
  const limit = options.untrackedLimit ?? UNTRACKED_FILE_LIMIT;
@@ -364,13 +402,13 @@ export async function gitChanges(cwd: string, options: Options = {}): Promise<Gi
 
  // Final state of the working folder (index + work tree) against the base: a file changed in a commit and again on disk counts once.
  const [total, uncommitted, untrackedList, commits, history, publishedBase, ahead] = await Promise.all([
-  git(root, ["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", baseSha], deadline),
-  hasHead ? git(root, ["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "HEAD"], deadline) : Promise.resolve({ ok: true, out: "" }),
-  git(root, ["ls-files", "--others", "--exclude-standard", "-z"], deadline),
-  hasHead && baseSha !== head.out.trim() ? git(root, ["rev-list", "--count", baseSha + "..HEAD"], deadline) : Promise.resolve({ ok: true, out: "0" }),
-  hasHead ? git(root, ["log", "--no-show-signature", "--no-notes", "--encoding=UTF-8", "-z", "-n", "20", "--format=%h%x00%s", head.out.trim(), "--"], deadline) : Promise.resolve({ ok: true, out: "" }),
-  readPublished(root, compareRef, deadline),
-  hasHead && baseSha !== head.out.trim() ? git(root, ["log", "--no-show-signature", "--no-notes", "--encoding=UTF-8", "-z", "-n", "3", "--format=%h%x00%s", baseSha + "..HEAD", "--"], deadline) : Promise.resolve({ ok: true, out: "" }),
+  git(root, ["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", baseSha, "--", ...paths], deadline),
+  hasHead ? git(root, ["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "HEAD", "--", ...paths], deadline) : Promise.resolve({ ok: true, out: "" }),
+  git(root, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...paths], deadline),
+  hasHead && baseSha !== head.out.trim() ? git(root, ["rev-list", "--count", baseSha + "..HEAD", "--", ...paths], deadline) : Promise.resolve({ ok: true, out: "0" }),
+  hasHead ? git(root, ["log", "--no-show-signature", "--no-notes", "--encoding=UTF-8", "-z", "-n", "20", "--format=%h%x00%s", head.out.trim(), "--", ...paths], deadline) : Promise.resolve({ ok: true, out: "" }),
+  readPublished(root, compareRef, deadline, paths),
+  hasHead && baseSha !== head.out.trim() ? git(root, ["log", "--no-show-signature", "--no-notes", "--encoding=UTF-8", "-z", "-n", "3", "--format=%h%x00%s", baseSha + "..HEAD", "--", ...paths], deadline) : Promise.resolve({ ok: true, out: "" }),
  ]);
  if (!total.ok || !untrackedList.ok) return { kind: "error", message: Date.now() >= deadline ? "git did not answer in time" : "git diff failed" };
  const recentCommits: GitCommit[] = [];
@@ -390,10 +428,11 @@ export async function gitChanges(cwd: string, options: Options = {}): Promise<Gi
  // shortcut: counts are from the thread's own base; if the base branch is another ref than that base (local upstream), they are unknown.
  const sameBase = !!publishedBase && publishedBase.ref === compareRef && base !== "head";
  const count = (ignoreMark: boolean) => publishedBase && options.branches && hasHead
-  ? projectUnreleased(root, publishedBase.ref, options.branches, { name: symbolic.ok && symbolic.out.trim() ? symbolic.out.trim() : "HEAD", sha: head.out.trim() }, deadline, ignoreMark)
+  ? projectUnreleased(root, publishedBase.ref, options.branches, { name: symbolic.ok && symbolic.out.trim() ? symbolic.out.trim() : "HEAD", sha: head.out.trim() }, deadline, ignoreMark, options.scope)
   : null;
  // Without a mark both calls have the same cache key and are one computation.
  const [project, work] = await Promise.all([count(false), count(true)]);
+ if (options.scope && options.branches && publishedBase && (!project || !work)) return { kind: "error", message: "Incomplete service Git comparison" };
  const published: PublishedGit | undefined = publishedBase && (project ? {
   ref: publishedBase.ref.slice(remoteRefPrefix.length),
   added: project.added, removed: project.removed,

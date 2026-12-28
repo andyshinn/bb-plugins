@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chipSummary, gitChipText, placePopover, readState, toggle, visibleRows, writeState, WIDGET_ROWS } from "./widget-state.ts";
+import { withLiveChildren, chipSummary, gitChipText, placePopover, readState, toggle, visibleRows, writeState, WIDGET_ROWS } from "./widget-state.ts";
 
 const memory = () => { const m = new Map<string, string>(); return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v), m }; };
 
@@ -83,4 +83,36 @@ test("GitHub links: commit page only for a hex hash, history of the base branch,
  assert.equal(githubHistoryUrl(gh, "origin/a#b"), gh + "/commits/a%23b");
  assert.equal(githubHistoryUrl(null, "origin/main"), null);
  assert.equal(githubHistoryUrl(gh, "origin"), null);
+});
+
+const child = {id:"one",parentThreadId:"parent",isHidden:false,isArchived:false,originKind:null,originPluginId:null,
+ displayTitle:"Same name",runtimeStatus:"idle",createdAt:1,updatedAt:2};
+
+test("two cached agents plus three new children are five during a slow snapshot", () => {
+ const children = ["one","two","three","four","five"].map((id,i)=>({...child,id,runtimeStatus:i<2?"idle":"active"}));
+ const previous = withLiveChildren("parent",children.slice(0,2),[],new Set());
+ previous[0].name="Known";
+ const all = withLiveChildren("parent",children,previous,new Set());
+ assert.equal(all.length,5);
+ assert.equal(all.filter(x=>x.state==="running").length,3);
+ assert.equal(new Set(all.map(x=>x.threadId)).size,5);
+ assert.equal(all.find(x=>x.id==="one")?.name,"Known");
+ assert.equal(previous.length,2);
+ assert.equal(withLiveChildren("parent",children,all,new Set()),all);
+});
+
+test("no snapshot, then a state change, retains the link exactly once",()=>{
+ const started=withLiveChildren("parent",[{...child,runtimeStatus:"active"}],[],new Set());
+ const done=withLiveChildren("parent",[child,child],started,new Set());
+ assert.equal(done.length,1);
+ assert.equal(done[0].threadId,child.id);
+ assert.equal(done[0].state,"done");
+ assert.equal(started[0].state,"running");
+ assert.deepEqual(withLiveChildren("parent",[],done,new Set()),done);
+});
+
+test("sidebar cannot add hidden, unrelated, deleted, archived, side chat or fork rows",()=>{
+ const others=[{...child,isHidden:true},{...child,originKind:"fork"},{...child,isArchived:true},
+  {...child,parentThreadId:"another"},{...child,originPluginId:"side-chat"},{...child,id:"parent"},{...child,id:"deleted"}];
+ assert.deepEqual(withLiveChildren("parent",others,[],new Set(["deleted"])),[]);
 });

@@ -5,7 +5,8 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AUTO_AFTER_PUSH_MS, AUTO_INTERVAL_MS, checkServer, serverInfo, sharedCommit } from "./deploy-check.ts";
-import { gitChanges } from "./git-stats.ts";
+import { deployRef, deployScope, gitChanges, git } from "./git-stats.ts";
+import { commitDetails } from "./commit-details.ts";
 
 const roots: string[] = [];
 const sh = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } }).toString().trim();
@@ -219,4 +220,74 @@ test("a finished task: the server is asked at once while it lacks base commits, 
  assert.deepEqual(await checkServer(one, "task", { now: 3_000 }), { ran: true }, "a task does not wait");
  assert.equal(sha("refs/bb/deployed"), tip);
  assert.deepEqual(await checkServer(one, "task", { now: 4_000 }), { ran: false }, "nothing is waiting for the server");
+});
+
+const scopes = [
+ {id:"web",label:"Web",threads:["thr_web","thr_blog"],paths:["f2.txt","one.txt","common"]},
+ {id:"api",label:"API",threads:["thr_api"],paths:["f3.txt","common"]},
+];
+const configure = (w:string) => sh(w,"config","--local","bb.deployScopes",JSON.stringify(scopes));
+test("scope uses the nearest binding, rejects bad configuration and cannot write arbitrary refs", async()=>{
+ const {w,sha}=project();
+ assert.equal(await deployScope(w,["thr_web"]),undefined);
+ configure(w);
+ assert.deepEqual(await deployScope(w,["thr_child","thr_blog"]),scopes[0]);
+ assert.deepEqual(await deployScope(w,["thr_api","thr_blog"]),scopes[1]);
+ assert.equal(await deployScope(w,["thr_unbound"]),undefined);
+ for(const rows of [[...scopes,scopes[0]],[{...scopes[0],id:"../main"}],[{...scopes[0],paths:[":(exclude)*"]}]]){
+  sh(w,"config","--local","bb.deployScopes",JSON.stringify(rows));
+  await assert.rejects(deployScope(w,["thr_web"]));
+ }
+ assert.throws(()=>git(w,["update-ref","--create-reflog","-m","bb: server check","refs/bb/services/../main",sha("HEAD")],Date.now()+1000));
+});
+test("same checkout, separate processes, histories, counts and details",async()=>{
+ const {w,one,sha}=project();
+ configure(w);
+ const web=scopes[0]!, api=scopes[1]!, first=sha("HEAD~2"), last=sha("HEAD");
+ setCommand(w,'case "$BB_DEPLOY_SCOPE" in web) echo '+first+' ;; api) echo '+last+' ;; *) exit 8 ;; esac');
+ await Promise.all([web,api].map(scope=>checkServer(w,"now",{scope})));
+ assert.equal(mark(w),null);
+ assert.equal(sha(deployRef(web)),first);
+ assert.equal(sha(deployRef(api)),last);
+ const branches=[{name:"bb/one",root:"thr_web"}];
+ const a=await gitChanges(w,{branches,scope:web}),b=await gitChanges(w,{branches,scope:api});
+ assert.ok(a.kind==="ok"&&b.kind==="ok");
+ assert.equal(a.published?.project?.commits,1);
+ assert.equal(a.published?.commits[0]?.subject,"commit 2");
+ assert.equal(a.published?.threads?.commits,1);
+ assert.equal(b.published?.project?.commits,0);
+ assert.equal(b.published?.threads,undefined);
+ assert.ok(b.recentCommits?.every(c=>c.subject==="commit 3"));
+ assert.equal((await sharedCommit(w,await serverInfo(w,api),api))?.server,true);
+ assert.equal((await sharedCommit(w,await serverInfo(w,web),web))?.server,false);
+ assert.equal(await commitDetails(w,last,web),null);
+ setCommand(w,"echo "+sha("HEAD~1"));
+ await checkServer(one,"now",{scope:web});
+ assert.equal((await sharedCommit(w,await serverInfo(w,web),web))?.server,true);
+ assert.equal((await serverInfo(w,web))?.history[0]?.hash,first);
+ assert.deepEqual((await serverInfo(w,api))?.history,[]);
+ setCommand(w,"exit 1");
+ await checkServer(w,"now",{scope:web});
+ assert.equal((await serverInfo(w,web))?.error,"failed");
+ assert.equal((await serverInfo(w,api))?.error,null);
+});
+test("mixed commit and dirty files count only paths of this service, shared files count in both",async()=>{
+ const {w,sha}=project();
+ configure(w);
+ const web=scopes[0]!,api=scopes[1]!;
+ setCommand(w,"echo "+sha("HEAD"));
+ for(const scope of scopes)await checkServer(w,"now",{scope});
+ writeFileSync(join(w,"f2.txt"),"web\n");
+ writeFileSync(join(w,"f3.txt"),"api\napi\n");
+ writeFileSync(join(w,"common"),"common\n");
+ sh(w,"add","f2.txt","f3.txt","common"); sh(w,"commit","-qm","mixed"); sh(w,"push","-q");
+ writeFileSync(join(w,"f2.txt"),"web\nedit\n");
+ writeFileSync(join(w,"unrelated"),"untracked\n");
+ const a=await gitChanges(w,{branches:[],scope:web}),b=await gitChanges(w,{branches:[],scope:api});
+ assert.ok(a.kind==="ok"&&b.kind==="ok");
+ assert.equal(a.uncommitted.files,1);
+ assert.equal(b.uncommitted.files,0);
+ assert.equal(a.published?.added,2);
+ assert.equal(b.published?.added,3);
+ assert.deepEqual((await commitDetails(w,sha("HEAD"),api))?.files.map(f=>f.path),["common","f3.txt"]);
 });

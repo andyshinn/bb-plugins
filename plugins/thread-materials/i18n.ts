@@ -268,14 +268,14 @@ export function dateTime(at: number, lang: Lang, timeZone?: string): string {
 }
 
 /** The message the rollback button sends to the thread's agent. */
-export function rollbackTask(lang: Lang, entry: { hash: string; subject: string | null; since: number | null; until: number | null }, timeZone?: string): string {
+export function rollbackTask(lang: Lang, entry: { hash: string; subject: string | null; since: number | null; until: number | null }, timeZone?: string, service?: string): string {
  const subject = entry.subject ?? "";
  if (lang === "ru") {
   const when = entry.since !== null ? "с " + dateTime(entry.since, lang, timeZone) : entry.until !== null ? "до " + dateTime(entry.until, lang, timeZone) : "раньше";
-  return "Откати production этого проекта на коммит " + entry.hash + " («" + subject + "»), он работал на сервере " + when + ". Действуй по правилам отката проекта из ARCHITECTURE.md и документов выпуска: проверь совместимость миграций и данных, сделай резервную точку, после отката проверь сервер и назови работающий коммит. Если откат небезопасен, остановись и объясни почему.";
+  return (service ? "Откати только сервис «" + service + "» на рабочем сервере. Остальные сервисы не меняй. Верни коммит " : "Откати production этого проекта на коммит ") + entry.hash + " («" + subject + "»), он работал на сервере " + when + ". Действуй по правилам отката проекта из ARCHITECTURE.md и документов выпуска: проверь совместимость миграций и данных, сделай резервную точку, после отката проверь сервер и назови работающий коммит. Если откат небезопасен, остановись и объясни почему.";
  }
  const when = entry.since !== null ? "since " + dateTime(entry.since, lang, timeZone) : entry.until !== null ? "until " + dateTime(entry.until, lang, timeZone) : "earlier";
- return "Roll production of this project back to commit " + entry.hash + " (\"" + subject + "\"); it ran on the server " + when + ". Follow the project's rollback rules from ARCHITECTURE.md and the release docs: check that migrations and data are compatible, make a backup point, check the server after the rollback and name the running commit. If the rollback is unsafe, stop and explain why.";
+ return (service ? "Roll back only the " + service + " service in production. Leave all other services unchanged. Restore commit " : "Roll production of this project back to commit ") + entry.hash + " (\"" + subject + "\"); it ran on the server " + when + ". Follow the project's rollback rules from ARCHITECTURE.md and the release docs: check that migrations and data are compatible, make a backup point, check the server after the rollback and name the running commit. If the rollback is unsafe, stop and explain why.";
 }
 
 /** Server-side strings (CLI, errors, notices) follow the same setting. */
