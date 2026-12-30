@@ -86,14 +86,30 @@ test('project settings mount below heading and dispose; creation only signals in
  let surface:any,creates=0;document.addEventListener('pc:surface',(e:any)=>surface=e.detail);document.addEventListener('pc:creating',()=>creates++);
  const ctrl=new AbortController();const dispose=projectSurfaces(ctrl.signal);await new Promise(r=>setTimeout(r,35));assert.equal(surface.id,'p1');assert.equal(surface.host.previousElementSibling.querySelector('h1').textContent,'Example');assert.equal(surface.host.nextElementSibling.querySelector('h2').textContent,'Checkouts');document.querySelector('button')!.click();assert.equal(creates,1);ctrl.abort();dispose();assert.equal(document.querySelector('.pc-project-surface'),null);dom.window.close();
 });
-test('project menu mounts palette for the clicked project and removes it on close',async()=>{
+test('project menu uses click fallback, resolves the reopened menu and stays before Icon without moving',async()=>{
  const dom=new JSDOM('<body><div data-sidebar-project-id="p2"><button aria-haspopup="menu">Actions</button></div></body>',{url:'http://localhost/threads/t1',pretendToBeVisual:true});
  Object.assign(globalThis,{document:dom.window.document,location:dom.window.location,MutationObserver:dom.window.MutationObserver,CustomEvent:dom.window.CustomEvent,Event:dom.window.Event,requestAnimationFrame:dom.window.requestAnimationFrame.bind(dom.window),cancelAnimationFrame:dom.window.cancelAnimationFrame.bind(dom.window)});
  let surface:any;document.addEventListener('pc:surface',(e:any)=>surface=e.detail);const ctrl=new AbortController();const dispose=projectSurfaces(ctrl.signal);
  document.querySelector('button')!.dispatchEvent(new Event('pointerdown',{bubbles:true}));
  const menu=document.createElement('div');menu.setAttribute('role','menu');menu.innerHTML='<div role="menuitem">Project settings</div>';document.body.append(menu);
  await new Promise(r=>setTimeout(r,50));assert.equal(surface.id,'p2');assert.equal(surface.host.parentElement,menu);assert.equal(menu.querySelectorAll('.pc-menu-surface').length,1);
- menu.remove();await new Promise(r=>setTimeout(r,50));assert.equal(surface,null);ctrl.abort();dispose();dom.window.close();
+ menu.remove();await new Promise(r=>setTimeout(r,50));assert.equal(surface,null);
+ document.body.insertAdjacentHTML('beforeend','<div data-sidebar-project-id="p3"><button aria-controls=":menu:">Actions</button></div>');
+ menu.id=':menu:';
+ const settings=menu.lastElementChild!;
+ const icon=document.createElement('div');icon.className='pi-menu-host';
+ settings.before(icon);document.body.append(menu);
+ await new Promise(r=>setTimeout(r,50));
+ assert.equal(surface.id,'p3');
+ assert.equal(surface.host.nextElementSibling,icon);
+ assert.equal(icon.nextElementSibling,settings);
+ const moves:MutationRecord[]=[];
+ const observer=new MutationObserver(records=>moves.push(...records));
+ observer.observe(menu,{childList:true});
+ document.body.append(document.createElement('aside'));
+ await new Promise(r=>setTimeout(r,50));
+ assert.equal(moves.length,0);
+ observer.disconnect();ctrl.abort();dispose();dom.window.close();
 });
 
 import {watchMenuExit} from './menu-lifecycle';

@@ -4,8 +4,12 @@ export function projectSurfaces(signal:AbortSignal){
  const scan=()=>{
   frame=0;
   const match=location.pathname.match(/^\/settings\/projects\/([^/]+)\/?$/);
-  const item=menuProject?[...document.querySelectorAll<HTMLElement>('[role=menu] [role=menuitem]')].find(i=>i.textContent?.trim()==='Project settings'):null;
-  const id=item?menuProject:match?.[1];
+  const settings=[...document.querySelectorAll<HTMLElement>('[role=menu]:not([data-state=closed]) > [role=menuitem]')].find(i=>i.textContent?.trim()==='Project settings');
+  const menuId=settings?.parentElement?.id;
+  const trigger=menuId?[...document.querySelectorAll('[data-sidebar-project-id] [aria-controls]')].find(el=>el.getAttribute('aria-controls')===menuId):null;
+  const project=trigger?.closest<HTMLElement>('[data-sidebar-project-id]')?.dataset.sidebarProjectId??menuProject;
+  const item=project?settings:null;
+  const id=item?project:match?.[1];
   // BB 0.52 uses breadcrumbs instead of an h1. The first section follows the project metadata.
   const section=match&&!item?document.querySelector('main section[data-settings-anchor]'):null;
   let heading=match&&!item&&!section?document.querySelector('main h1'):null;
@@ -23,7 +27,11 @@ export function projectSurfaces(signal:AbortSignal){
   }
   if(heading){
    if(heading.nextElementSibling!==host)heading.after(host);
-  }else if(target.previousElementSibling!==host)target.before(host);
+  }else{
+   const previous=target.previousElementSibling;
+   const anchor=item&&previous?.classList.contains('pi-menu-host')?previous:target;
+   if(anchor.previousElementSibling!==host)anchor.before(host);
+  }
   if(fresh)document.dispatchEvent(new CustomEvent('pc:surface',{detail:{id,host}}));
  };
  const schedule=()=>{if(!frame)frame=requestAnimationFrame(scan);};
