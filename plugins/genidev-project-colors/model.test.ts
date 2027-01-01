@@ -113,7 +113,7 @@ test('project menu uses click fallback, resolves the reopened menu and stays bef
  observer.disconnect();ctrl.abort();dispose();dom.window.close();
 });
 
-import {watchMenuExit} from './menu-lifecycle';
+import {watchMenuExit,watchPickerEscape} from './menu-lifecycle';
 test('Colour flyout closes for sibling hover/focus and outside clicks, not inside controls',()=>{
  const dom=new JSDOM('<body><div role="menu"><button id="filter" role="menuitem">Filter</button><div id="anchor"><button>Colour</button><div><input id="rgb"></div></div></div><div id="outside"></div></body>');
  const d=dom.window.document;let closes=0;
@@ -198,4 +198,16 @@ test('settings swatches: whole palette, plus the current colour only when it is 
  assert.deepEqual(settingsSwatches(null),palette);
  assert.deepEqual(settingsSwatches('#d59b38'),palette);
  assert.deepEqual(settingsSwatches('#abcdef'),[...palette,'#ABCDEF']);
+});
+test('settings picker: Escape closes it from inside or after focus is lost, never from another control',()=>{
+ const dom=new JSDOM('<body><div id="row"><input id="rgb"></div><input id="other"></body>');
+ const d=dom.window.document;let closes=0,host=0;
+ d.addEventListener('keydown',()=>host++,true);
+ const stop=watchPickerEscape(d.querySelector<HTMLElement>('#row')!,()=>closes++);
+ const press=(key='Escape')=>{const e=new dom.window.KeyboardEvent('keydown',{key,bubbles:true,cancelable:true});d.activeElement!.dispatchEvent(e);return e.defaultPrevented;};
+ d.querySelector<HTMLElement>('#rgb')!.focus();assert(press());assert.deepEqual([closes,host],[1,0]);
+ d.querySelector<HTMLElement>('#rgb')!.blur();assert.equal(d.activeElement,d.body);assert(press());assert.deepEqual([closes,host],[2,0]);
+ assert(!press('Enter'));assert.deepEqual([closes,host],[2,1]);
+ d.querySelector<HTMLElement>('#other')!.focus();assert(!press());assert.deepEqual([closes,host],[2,2]);
+ stop();d.querySelector<HTMLElement>('#rgb')!.focus();assert(!press());assert.deepEqual([closes,host],[2,3]);dom.window.close();
 });

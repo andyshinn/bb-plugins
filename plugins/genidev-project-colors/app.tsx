@@ -1,5 +1,5 @@
 import {createPortal} from 'react-dom';
-import {watchMenuExit} from './menu-lifecycle';
+import {watchMenuExit,watchPickerEscape} from './menu-lifecycle';
 import {projectSurfaces} from './project-surfaces';
 import {useCallback,useEffect,useId,useLayoutEffect,useMemo,useRef,useState} from 'react';
 const FLY_GAP=4,FLY_EDGE=8;
@@ -70,12 +70,13 @@ function ProjectRow({project,recent,compact=false,save}:{project:ProjectColor;re
 
  async function commit(color:string|null){setBusy(true);setError(null);try{await save(color);}catch(e){setError({cause:e});}finally{setBusy(false);}}
  const[open,setOpen]=useState(!compact);const pickerId=useId();const toggle=useRef<HTMLButtonElement>(null);
+ useEffect(()=>{if(!compact||!open||!root.current)return;return watchPickerEscape(root.current,()=>{setOpen(false);toggle.current?.focus({preventScroll:true});});},[compact,open]);
  const swatches=compact?settingsSwatches(project.color):[...new Set([...recent,...PALETTE.map(c=>c.hex)])].slice(0,3);
  const current=compact?project.color?.toUpperCase():project.color;
  const rgb=fromHsv(hsv.h,hsv.s,hsv.v);
  const change=(next:typeof hsv)=>{latest.current=next;setHsv(next);};
  const choose=(e:React.PointerEvent<HTMLDivElement>)=>{const r=e.currentTarget.getBoundingClientRect();change({...latest.current,s:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),v:1-Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))});};
- return <div className="pc-setting-row" ref={root} onKeyDown={e=>{if(e.key!=='Escape')e.stopPropagation();else if(compact&&open){e.preventDefault();e.stopPropagation();setOpen(false);toggle.current?.focus({preventScroll:true});}}}>
+ return <div className="pc-setting-row" ref={root} onKeyDown={e=>{if(e.key!=='Escape')e.stopPropagation();}}>
   {compact?<h2 className="pc-strip-title">{t.stripTitle}</h2>:<div className="pc-project-name">{t.projectColor} <span>{project.name}</span></div>}
   <div className="pc-swatches" role="group" aria-label={t.projectColorFor(project.name)}>
    {swatches.map((color,i)=><button type="button" key={color} disabled={busy} aria-label={t.swatch(i+1,color)} title={color} aria-pressed={current===color} onClick={()=>commit(color)}><span style={{background:color}}/></button>)}
