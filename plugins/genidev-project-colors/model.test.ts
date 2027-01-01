@@ -5,7 +5,7 @@ import {createFakePluginHost} from '@get-bb/plugin-sdk/testing';
 import plugin from './server';
 import {decorateProjects} from './decoration';
 import {LANGUAGE_SETTING,STRINGS,resolveLanguage,saveErrorText} from './strings';
-import {FULL_WIDTH_SETTING,PALETTE,defaultColor,validColor} from './palette';
+import {FULL_WIDTH_SETTING,PALETTE,defaultColor,settingsSwatches,validColor} from './palette';
 test('palette: valid, stable across Unicode forms',()=>{assert.equal(new Set(PALETTE.map(x=>x.hex)).size,8);assert(PALETTE.every(x=>validColor(x.hex)));assert.equal(defaultColor('Зимний сад'),defaultColor('Зимний сад'));assert(!validColor('red;display:none'));});
 test('RPC validates, persists custom colors and explicit reset',async()=>{
  let {bb,harness}=createFakePluginHost({pluginId:'genidev-project-colors',sdk:{projects:{list:async()=>[{id:'p1',name:'Demo project'}] as any}}});
@@ -192,4 +192,10 @@ test('save errors: known refusals are translated, other details are kept',()=>{
  assert.equal(saveErrorText(gone,STRINGS.en),STRINGS.en.projectGone);assert.equal(saveErrorText(gone,STRINGS.ru),STRINGS.ru.projectGone);
  assert.equal(saveErrorText(new Error('offline'),STRINGS.ru),'Не удалось сохранить цвет: offline');
  assert.equal(saveErrorText('boom',STRINGS.en),STRINGS.en.saveFailed);
+});
+test('settings swatches: whole palette, plus the current colour only when it is custom',()=>{
+ const palette=PALETTE.map(c=>c.hex);
+ assert.deepEqual(settingsSwatches(null),palette);
+ assert.deepEqual(settingsSwatches('#d59b38'),palette);
+ assert.deepEqual(settingsSwatches('#abcdef'),[...palette,'#ABCDEF']);
 });

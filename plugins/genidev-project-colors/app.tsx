@@ -1,11 +1,11 @@
 import {createPortal} from 'react-dom';
 import {watchMenuExit} from './menu-lifecycle';
 import {projectSurfaces} from './project-surfaces';
-import {useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
+import {useCallback,useEffect,useId,useLayoutEffect,useMemo,useRef,useState} from 'react';
 const FLY_GAP=4,FLY_EDGE=8;
 import {experimental_Icon as Icon,definePluginApp,useRpc,useRealtime,useSettings,experimental_useSidebarThreads} from '@get-bb/plugin-sdk/app';
 import type {rpcContract} from './server';
-import {FULL_WIDTH_SETTING,PALETTE,type ProjectColor} from './palette';
+import {FULL_WIDTH_SETTING,PALETTE,settingsSwatches,type ProjectColor} from './palette';
 import {fromHsv,hex,toHsv} from './color';
 import {LANGUAGE_SETTING,STRINGS,resolveLanguage,saveErrorText} from './strings';
 import {decorateProjects,UNDERLINE_ATTRIBUTE} from './decoration';
@@ -27,9 +27,10 @@ function Colors(){
  useEffect(()=>{const change=(e:Event)=>setSurface((e as CustomEvent).detail);const creating=()=>{baseline.current={ids:new Set(current.current.map(p=>p.id)),time:Date.now()};};document.addEventListener('pc:surface',change);document.addEventListener('pc:creating',creating);document.dispatchEvent(new Event('pc:surfaces-ready'));return()=>{document.removeEventListener('pc:surface',change);document.removeEventListener('pc:creating',creating);};},[]);
  useEffect(()=>{const b=baseline.current;if(!b)return;if(Date.now()-b.time>300000){baseline.current=null;return;}const added=projects.filter(p=>!b.ids.has(p.id));if(added.length){baseline.current=null;if(added.length===1)setCreated(added[0].id);}},[projects]);
  const project=projects.find(p=>p.id===(created??surface?.id));
- const row=project?<ProjectRow key={project.id} project={project} recent={recent} initiallyOpen={!!surface?.host.classList.contains('pc-menu-surface')} save={async color=>{await rpc.call('set',{projectId:project.id,color});refresh();}}/>:null;
+ const inSettings=!created&&!!surface&&!surface.host.classList.contains('pc-menu-surface');
+ const row=project?<ProjectRow key={project.id} project={project} recent={recent} compact={inSettings} save={async color=>{await rpc.call('set',{projectId:project.id,color});refresh();}}/>:null;
  if(created&&project)return <div className="pc-created-backdrop"><div className="pc-created pc-settings" role="dialog" aria-modal="true" aria-label={t.createdDialog} onKeyDown={e=>{if(e.key==='Escape'){e.preventDefault();setCreated(null);}if(e.key==='Tab'){const items=[...e.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled)')];const i=items.indexOf(document.activeElement as HTMLElement);if(e.shiftKey&&i===0){e.preventDefault();items.at(-1)?.focus();}else if(!e.shiftKey&&i===items.length-1){e.preventDefault();items[0]?.focus();}}}}><p>{t.projectAdded}</p>{row}<button type="button" className="pc-apply" autoFocus onClick={()=>setCreated(null)}>{t.done}</button></div></div>;
- return surface&&project?createPortal(surface.host.classList.contains('pc-menu-surface')?<MenuPalette>{row}</MenuPalette>:<><h2 className="pc-strip-title">{t.stripTitle}</h2>{row}</>,surface.host):null;
+ return surface&&project?createPortal(inSettings?row:<MenuPalette>{row}</MenuPalette>,surface.host):null;
 }
 // Fallback only; the live class list of a native submenu sibling (Organize/Sort by/Filter) is used when present.
 const NATIVE_SUBMENU_CLASS='flex cursor-default gap-2 select-none items-center rounded-sm px-2 py-[0.3125rem] text-xs outline-none focus:bg-state-hover focus:text-foreground data-[state=open]:bg-state-active data-[state=open]:text-foreground [&_[data-icon-root]]:pointer-events-none [&_[data-icon-root]]:size-4 [&_[data-icon-root]]:shrink-0 transition-none data-[last-hovered]:bg-state-hover data-[last-hovered]:text-foreground [&>[data-icon-root]:last-child]:size-3 [&>[data-icon-root]:last-child]:text-subtle-foreground';
@@ -61,22 +62,27 @@ function MenuPalette({children}:{children:React.ReactNode}){
  {open&&<div ref={flyout} className={flyoutClass+' pc-flyout pc-settings'} data-side={side}>{children}</div>}
  </div>;
 }
-function ProjectRow({project,recent,initiallyOpen=false,save}:{project:ProjectColor;recent:string[];initiallyOpen?:boolean;save:(color:string|null)=>Promise<void>}){
+// compact: the one-line card on the project settings page, where the RGB picker opens on demand.
+function ProjectRow({project,recent,compact=false,save}:{project:ProjectColor;recent:string[];compact?:boolean;save:(color:string|null)=>Promise<void>}){
  const t=useStrings();
  const[busy,setBusy]=useState(false);const[error,setError]=useState<{cause:unknown}|null>(null);const[hsv,setHsv]=useState(()=>toHsv(project.color??'#4F8FF7'));const root=useRef<HTMLDivElement>(null);const latest=useRef(hsv);
  useEffect(()=>{const next=toHsv(project.color??'#4F8FF7');setHsv(next);latest.current=next;},[project.color]);
 
  async function commit(color:string|null){setBusy(true);setError(null);try{await save(color);}catch(e){setError({cause:e});}finally{setBusy(false);}}
+ const[open,setOpen]=useState(!compact);const pickerId=useId();const toggle=useRef<HTMLButtonElement>(null);
+ const swatches=compact?settingsSwatches(project.color):[...new Set([...recent,...PALETTE.map(c=>c.hex)])].slice(0,3);
+ const current=compact?project.color?.toUpperCase():project.color;
  const rgb=fromHsv(hsv.h,hsv.s,hsv.v);
  const change=(next:typeof hsv)=>{latest.current=next;setHsv(next);};
  const choose=(e:React.PointerEvent<HTMLDivElement>)=>{const r=e.currentTarget.getBoundingClientRect();change({...latest.current,s:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),v:1-Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))});};
- return <div className="pc-setting-row" ref={root} onKeyDown={e=>{if(e.key!=='Escape')e.stopPropagation();}}>
-  <div className="pc-project-name">{t.projectColor} <span>{project.name}</span></div>
+ return <div className="pc-setting-row" ref={root} onKeyDown={e=>{if(e.key!=='Escape')e.stopPropagation();else if(compact&&open){e.preventDefault();e.stopPropagation();setOpen(false);toggle.current?.focus({preventScroll:true});}}}>
+  {compact?<h2 className="pc-strip-title">{t.stripTitle}</h2>:<div className="pc-project-name">{t.projectColor} <span>{project.name}</span></div>}
   <div className="pc-swatches" role="group" aria-label={t.projectColorFor(project.name)}>
-   {[...new Set([...recent,...PALETTE.map(c=>c.hex)])].slice(0,3).map((color,i)=><button type="button" key={color} disabled={busy} aria-label={t.swatch(i+1,color)} title={color} aria-pressed={project.color===color} onClick={()=>commit(color)}><span style={{background:color}}/></button>)}
+   {swatches.map((color,i)=><button type="button" key={color} disabled={busy} aria-label={t.swatch(i+1,color)} title={color} aria-pressed={current===color} onClick={()=>commit(color)}><span style={{background:color}}/></button>)}
    <button type="button" disabled={busy} aria-label={t.noColor} title={t.noColor} aria-pressed={project.color===null} onClick={()=>commit(null)}><span className="pc-no-color"/></button>
   </div>
-  {<div className="pc-custom" role="group" aria-label={t.rgbPalette(project.name)}>
+  {compact&&<button type="button" ref={toggle} className="pc-toggle" aria-label={t.customColor} title={t.customColor} aria-expanded={open} aria-controls={open?pickerId:undefined} onClick={()=>setOpen(!open)}><Icon name="ChevronDown" aria-hidden="true"/></button>}
+  {open&&<div id={pickerId} className="pc-custom" role="group" aria-label={t.rgbPalette(project.name)}>
    <div className="pc-spectrum" aria-label={t.spectrum} style={{backgroundColor:`hsl(${hsv.h} 100% 50%)`}} onPointerDown={e=>{if(busy)return;e.currentTarget.setPointerCapture(e.pointerId);choose(e);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))choose(e);}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){choose(e);e.currentTarget.releasePointerCapture(e.pointerId);void commit(hex(fromHsv(latest.current.h,latest.current.s,latest.current.v)));}}}>
     <span style={{left:`${hsv.s*100}%`,top:`${(1-hsv.v)*100}%`}}/>
    </div>
