@@ -1,6 +1,6 @@
 # Устройство плагина
 
-- `project-surfaces.ts` → событие `pc:surface` → `app.tsx` → React-портал в настройках или меню. За изменениями разметки вне ленты сообщений следит `scoped-observer.ts`.
+- `project-surfaces.ts` → событие `pc:surface` → `app.tsx` → React-портал в меню проекта. За изменениями разметки вне ленты сообщений следит `scoped-observer.ts`.
 - `app.tsx` → RPC `state` и `set` → `server.ts` → каталог проектов BB и KV плагина. Ключ `color:<id>` хранит цвет и время выбора, `recent-colors` хранит до трёх последних цветов.
 - Событие `changed` обновляет состояние React. Через `pc:state` его получает `decoration.ts`, который меняет подчёркивание в сайдбаре.
 

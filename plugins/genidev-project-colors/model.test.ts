@@ -80,11 +80,11 @@ test('full-width setting is registered and off by default',async()=>{
 import {fromHsv,hex,toHsv} from './color';
 test('RGB spectrum round-trips exact colors',()=>{for(const c of ['#000000','#FFFFFF','#FF0000','#00FF00','#0000FF','#1A7BC9']){const v=toHsv(c);assert.equal(hex(fromHsv(v.h,v.s,v.v)),c);}});
 import {projectSurfaces} from './project-surfaces';
-test('project settings mount below heading and dispose; creation only signals intent',async()=>{
+test('legacy project settings stay untouched and creation still signals intent',async()=>{
  const dom=new JSDOM('<body><main><div><section><h1>Example</h1></section><section><h2>Checkouts</h2></section></div></main><button>Add a project</button></body>',{url:'http://localhost/settings/projects/p1',pretendToBeVisual:true});
  Object.assign(globalThis,{document:dom.window.document,location:dom.window.location,MutationObserver:dom.window.MutationObserver,CustomEvent:dom.window.CustomEvent,Event:dom.window.Event,requestAnimationFrame:dom.window.requestAnimationFrame.bind(dom.window),cancelAnimationFrame:dom.window.cancelAnimationFrame.bind(dom.window)});
  let surface:any,creates=0;document.addEventListener('pc:surface',(e:any)=>surface=e.detail);document.addEventListener('pc:creating',()=>creates++);
- const ctrl=new AbortController();const dispose=projectSurfaces(ctrl.signal);await new Promise(r=>setTimeout(r,35));assert.equal(surface.id,'p1');assert.equal(surface.host.previousElementSibling.querySelector('h1').textContent,'Example');assert.equal(surface.host.nextElementSibling.querySelector('h2').textContent,'Checkouts');document.querySelector('button')!.click();assert.equal(creates,1);ctrl.abort();dispose();assert.equal(document.querySelector('.pc-project-surface'),null);dom.window.close();
+ const ctrl=new AbortController();const dispose=projectSurfaces(ctrl.signal);await new Promise(r=>setTimeout(r,35));assert.equal(surface,undefined);assert.equal(document.querySelector('main .pc-settings'),null);document.querySelector('button')!.click();assert.equal(creates,1);ctrl.abort();dispose();assert.equal(document.querySelector('.pc-project-surface'),null);dom.window.close();
 });
 test('project menu uses click fallback, resolves the reopened menu and stays before Icon without moving',async()=>{
  const dom=new JSDOM('<body><div data-sidebar-project-id="p2"><button aria-haspopup="menu">Actions</button></div></body>',{url:'http://localhost/threads/t1',pretendToBeVisual:true});
@@ -135,7 +135,7 @@ test('Colour grace cancels on flyout entry, preserves captures and disposes time
  assert(d.querySelector('[role="menu"]')!.classList.contains('pc-colour-open'));assert(d.querySelector('#filter')!.hasAttribute('data-highlighted'));
  fire('#gap','pointerover');stop();await wait();assert.equal(closes,1);assert(!d.querySelector('[role="menu"]')!.classList.contains('pc-colour-open'));dom.window.close();
 });
-test('BB 0.52: late settings sections, remount and navigation without a new heading',async t=>{
+test('BB 0.52: settings remain unchanged across navigation and another project menu',async t=>{
  const dom=new JSDOM('<main><nav aria-label="Breadcrumb"><span aria-current="page">Demo</span></nav><div class="max-w-3xl"><div>No git remote · 1 machine</div></div></main>',{url:'http://localhost/settings/projects/p1',pretendToBeVisual:true});
  const w=dom.window;
  Object.assign(globalThis,{document:w.document,location:w.location,MutationObserver:w.MutationObserver,CustomEvent:w.CustomEvent,requestAnimationFrame:w.requestAnimationFrame.bind(w),cancelAnimationFrame:w.cancelAnimationFrame.bind(w)});
@@ -150,21 +150,21 @@ test('BB 0.52: late settings sections, remount and navigation without a new head
  await settle();assert.equal(id,null);
  root.insertAdjacentHTML('beforeend',sections);
  await Promise.resolve();await settle();
- assert.equal(id,'p1');
- const host=document.querySelector('.pc-project-surface')!;
- assert.equal(host.previousElementSibling,root.firstElementChild);
- assert.equal(host.nextElementSibling,root.querySelector('section'));
- root.append(document.createElement('hr'));
- await Promise.resolve();await settle();
- assert.equal(document.querySelector('.pc-project-surface'),host);
+ assert.equal(id,null);
+ assert.equal(root.children.length,3);
  w.history.pushState({},'','/settings/projects/p2');
  w.dispatchEvent(new w.PopStateEvent('popstate'));
- await settle();assert.equal(id,'p2');
  root.innerHTML='<div>New project</div>'+sections;
  await Promise.resolve();await settle();
- assert.equal(root.querySelectorAll('.pc-project-surface').length,1);
- assert.equal(id,'p2');
- w.history.pushState({},'','/settings');
- w.dispatchEvent(new w.PopStateEvent('popstate'));
- await settle();assert.equal(id,null);assert.equal(document.querySelector('.pc-project-surface'),null);
+ assert.equal(id,null);
+ const original=root.innerHTML;
+ document.body.insertAdjacentHTML('beforeend','<div data-sidebar-project-id="p3"><button aria-controls="actions"></button></div><div role="menu" id="actions"><div role="menuitem">Project settings</div></div>');
+ await Promise.resolve();await settle();
+ assert.equal(id,'p3');
+ assert.ok(document.querySelector('#actions > .pc-menu-surface'));
+ document.querySelector('#actions')!.remove();
+ await Promise.resolve();await settle();
+ assert.equal(id,null);
+ assert.equal(root.innerHTML,original);
+ assert.equal(document.querySelector('.pc-settings'),null);
 });

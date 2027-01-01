@@ -24,9 +24,9 @@ function Colors(){
  useEffect(()=>{const change=(e:Event)=>setSurface((e as CustomEvent).detail);const creating=()=>{baseline.current={ids:new Set(current.current.map(p=>p.id)),time:Date.now()};};document.addEventListener('pc:surface',change);document.addEventListener('pc:creating',creating);document.dispatchEvent(new Event('pc:surfaces-ready'));return()=>{document.removeEventListener('pc:surface',change);document.removeEventListener('pc:creating',creating);};},[]);
  useEffect(()=>{const b=baseline.current;if(!b)return;if(Date.now()-b.time>300000){baseline.current=null;return;}const added=projects.filter(p=>!b.ids.has(p.id));if(added.length){baseline.current=null;if(added.length===1)setCreated(added[0].id);}},[projects]);
  const project=projects.find(p=>p.id===(created??surface?.id));
- const row=project?<ProjectRow key={project.id} project={project} recent={recent} initiallyOpen={!!surface?.host.classList.contains('pc-menu-surface')} save={async color=>{await rpc.call('set',{projectId:project.id,color});refresh();}}/>:null;
+ const row=project?<ProjectRow key={project.id} project={project} recent={recent} save={async color=>{await rpc.call('set',{projectId:project.id,color});refresh();}}/>:null;
  if(created&&project)return <div className="pc-created-backdrop"><div className="pc-created pc-settings" role="dialog" aria-modal="true" aria-label="Оформление нового проекта" onKeyDown={e=>{if(e.key==='Escape'){e.preventDefault();setCreated(null);}if(e.key==='Tab'){const items=[...e.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled)')];const i=items.indexOf(document.activeElement as HTMLElement);if(e.shiftKey&&i===0){e.preventDefault();items.at(-1)?.focus();}else if(!e.shiftKey&&i===items.length-1){e.preventDefault();items[0]?.focus();}}}}><p>Проект добавлен</p>{row}<button type="button" className="pc-apply" autoFocus onClick={()=>setCreated(null)}>Готово</button></div></div>;
- return surface&&project?createPortal(surface.host.classList.contains('pc-menu-surface')?<MenuPalette>{row}</MenuPalette>:<><h2 className="pc-strip-title">Цвет полоски</h2>{row}</>,surface.host):null;
+ return surface&&project?createPortal(<MenuPalette>{row}</MenuPalette>,surface.host):null;
 }
 // Fallback only; the live class list of a native submenu sibling (Organize/Sort by/Filter) is used when present.
 const NATIVE_SUBMENU_CLASS='flex cursor-default gap-2 select-none items-center rounded-sm px-2 py-[0.3125rem] text-xs outline-none focus:bg-state-hover focus:text-foreground data-[state=open]:bg-state-active data-[state=open]:text-foreground [&_[data-icon-root]]:pointer-events-none [&_[data-icon-root]]:size-4 [&_[data-icon-root]]:shrink-0 transition-none data-[last-hovered]:bg-state-hover data-[last-hovered]:text-foreground [&>[data-icon-root]:last-child]:size-3 [&>[data-icon-root]:last-child]:text-subtle-foreground';
@@ -52,12 +52,12 @@ function MenuPalette({children}:{children:React.ReactNode}){
    left=Math.max(FLY_EDGE,Math.min(left,window.innerWidth-FLY_EDGE-w));top=Math.max(FLY_EDGE,Math.min(top,window.innerHeight-FLY_EDGE-h));panel.style.left=`${left-origin.left}px`;panel.style.top=`${top-origin.top}px`;setSide(next);};
   place();const ro=new ResizeObserver(place);ro.observe(panel);window.addEventListener('resize',place);return()=>{ro.disconnect();window.removeEventListener('resize',place);};},[open]);
  const show=()=>{anchor.current?.querySelector<HTMLButtonElement>('.pc-menu-trigger')?.focus({preventScroll:true});setOpen(true);};
- return <div ref={anchor} className="pc-menu-anchor" onMouseEnter={show} onKeyDown={e=>{if(e.key==='Escape'&&open){e.stopPropagation();setOpen(false);}if(e.key==='ArrowRight'){e.preventDefault();e.stopPropagation();show();}}}>
+ return <div ref={anchor} className="pc-menu-anchor" onPointerEnter={e=>{if(e.pointerType==="mouse")show();}} onKeyDown={e=>{if(e.key==='Escape'&&open){e.stopPropagation();setOpen(false);}if(e.key==='ArrowRight'){e.preventDefault();e.stopPropagation();show();}}}>
  <button type="button" role="menuitem" className={'pc-menu-trigger '+nativeClass} aria-haspopup="menu" aria-expanded={open} data-state={open?'open':'closed'} tabIndex={-1} onClick={show}><Icon name="Palette" aria-hidden="true" className="pc-menu-icon"/><span className="pc-menu-label">Colour</span><Icon name="ChevronRight" aria-hidden="true" className="ml-auto pc-submenu-arrow"/></button>
  {open&&<div ref={flyout} className={flyoutClass+' pc-flyout pc-settings'} data-side={side}>{children}</div>}
  </div>;
 }
-function ProjectRow({project,recent,initiallyOpen=false,save}:{project:ProjectColor;recent:string[];initiallyOpen?:boolean;save:(color:string|null)=>Promise<void>}){
+function ProjectRow({project,recent,save}:{project:ProjectColor;recent:string[];save:(color:string|null)=>Promise<void>}){
  const[busy,setBusy]=useState(false);const[error,setError]=useState('');const[hsv,setHsv]=useState(()=>toHsv(project.color??'#4F8FF7'));const root=useRef<HTMLDivElement>(null);const latest=useRef(hsv);
  useEffect(()=>{const next=toHsv(project.color??'#4F8FF7');setHsv(next);latest.current=next;},[project.color]);
 
