@@ -63,10 +63,10 @@ function MenuPalette({children}:{children:React.ReactNode}){
 }
 function ProjectRow({project,recent,initiallyOpen=false,save}:{project:ProjectColor;recent:string[];initiallyOpen?:boolean;save:(color:string|null)=>Promise<void>}){
  const t=useStrings();
- const[busy,setBusy]=useState(false);const[error,setError]=useState('');const[hsv,setHsv]=useState(()=>toHsv(project.color??'#4F8FF7'));const root=useRef<HTMLDivElement>(null);const latest=useRef(hsv);
+ const[busy,setBusy]=useState(false);const[error,setError]=useState<{cause:unknown}|null>(null);const[hsv,setHsv]=useState(()=>toHsv(project.color??'#4F8FF7'));const root=useRef<HTMLDivElement>(null);const latest=useRef(hsv);
  useEffect(()=>{const next=toHsv(project.color??'#4F8FF7');setHsv(next);latest.current=next;},[project.color]);
 
- async function commit(color:string|null){setBusy(true);setError('');try{await save(color);}catch(e){setError(saveErrorText(e,t));}finally{setBusy(false);}}
+ async function commit(color:string|null){setBusy(true);setError(null);try{await save(color);}catch(e){setError({cause:e});}finally{setBusy(false);}}
  const rgb=fromHsv(hsv.h,hsv.s,hsv.v);
  const change=(next:typeof hsv)=>{latest.current=next;setHsv(next);};
  const choose=(e:React.PointerEvent<HTMLDivElement>)=>{const r=e.currentTarget.getBoundingClientRect();change({...latest.current,s:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),v:1-Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))});};
@@ -83,7 +83,7 @@ function ProjectRow({project,recent,initiallyOpen=false,save}:{project:ProjectCo
    <label className="pc-hue"><span>{t.hue}</span><input aria-label={t.hue} type="range" min="0" max="359" value={Math.round(hsv.h)} disabled={busy} onChange={e=>change({...hsv,h:+e.target.value})}/></label>
    <div className="pc-rgb">{['R','G','B'].map((name,i)=><label key={name}>{name}<input type="number" min="0" max="255" aria-label={name} value={rgb[i]} disabled={busy} onChange={e=>{const next=[...rgb];next[i]=Math.max(0,Math.min(255,Number(e.target.value)));change(toHsv(hex(next)));}}/></label>)}<button type="button" className="pc-apply" disabled={busy} onClick={()=>commit(hex(rgb))}>{t.apply}</button></div>
   </div>}
-  {error&&<p role="alert">{error}</p>}<span className="pc-status" aria-live="polite">{busy?t.saving:''}</span>
+  {error&&<p role="alert">{saveErrorText(error.cause,t)}</p>}<span className="pc-status" aria-live="polite">{busy?t.saving:''}</span>
  </div>;
 }
 export default definePluginApp(app=>{
